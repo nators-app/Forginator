@@ -172,6 +172,57 @@ pub fn mcp_tool_definitions() -> Value {
                     "doc_id": { "type": "integer" }
                 }
             }
+        },
+        {
+            "name": "memory_search_requests",
+            "description": "대화 기록이 초기화되거나 압축되었을 때, 자연어 질문만으로 1~3차 키워드 선별 검색을 수행하여 36진수 코드 요청서(Y-ABCDNNNN)와 그 요청서가 변경시킨 기획서(00~06) 구역을 약 1만 토큰 예산 안에서 함께 복원합니다.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "찾으려는 의사결정이나 기획 내용을 자연어 문장 그대로 입력 (임의 키워드 축약 불필요)" },
+                    "project_ab": { "type": "string", "description": "특정 프로젝트 코드(예: 01)만 검색할 때 지정 (생략 시 전체 프로젝트 검색)" },
+                    "rounds": { "type": "integer", "default": 3, "description": "검색 선별 차수 (1~3차)" },
+                    "budget_tokens": { "type": "integer", "default": 10000, "description": "복원 컨텍스트 최대 토큰 예산 (기본 10,000토큰)" }
+                }
+            }
+        },
+        {
+            "name": "memory_list_requests",
+            "description": "프로젝트 목록(36진수 AB 코드 · 최대 1,296개)과 버전별로 독립 분리 보관된 요청서 목록(Y-ABCDNNNN_YYMMDD_요청서-<제목>_v.0.0.XX.md)을 조회합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_ab": { "type": "string", "description": "특정 프로젝트(AB)의 요청서만 필터링할 때 지정" }
+                }
+            }
+        },
+        {
+            "name": "memory_open_request",
+            "description": "특정 기억 코드(예: 0-01000001)의 독립 요청서(.md) 원문과 연결된 기획서 변경 구역 이력을 열람합니다.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["code"],
+                "properties": {
+                    "code": { "type": "string", "description": "요청서 기억 코드 (예: 0-01000001)" }
+                }
+            }
+        },
+        {
+            "name": "memory_submit_request_draft",
+            "description": "작성자가 작성방에 남긴 산문 요청서(Y-ABCDNNNN)를 바탕으로 외부 MCP 에이전트가 작성한 00~06 기획서 마크다운 원문을 제출합니다 (초안 v.0.0.01은 즉시 본문 반영, 후속 수정 v.0.0.02+는 OX 결재 상정).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["markdown"],
+                "properties": {
+                    "code": { "type": "string", "description": "연결할 요청서 코드 (생략 시 해당 프로젝트의 최신 요청서에 연결)" },
+                    "project_ab": { "type": "string", "default": "01", "description": "36진수 2자리 프로젝트 코드" },
+                    "template_cd": { "type": "string", "default": "01", "description": "대상 문서 서식 코드 (00~06)" },
+                    "agent_name": { "type": "string", "default": "Web MCP Agent" },
+                    "force_direct_replace": { "type": "boolean", "default": false },
+                    "markdown": { "type": "string", "description": "완성된 기획서 마크다운 원문" }
+                }
+            }
         }
     ])
 }
@@ -194,7 +245,7 @@ pub async fn handle_mcp_rpc(
                 },
                 "serverInfo": {
                     "name": "forginator-mcp",
-                    "version": "0.3.2"
+                    "version": "0.5.0"
                 }
             }),
         )),
@@ -297,6 +348,9 @@ async fn dispatch_tool(
                     json!({
                         "id": d.id,
                         "package_id": d.package_id,
+                        "project_ab": d.project_ab,
+                        "template_cd": d.template_cd,
+                        "version_label": d.version_label,
                         "title": d.title,
                         "file_name": d.file_name,
                         "updated_at": d.updated_at,
@@ -506,6 +560,60 @@ async fn dispatch_tool(
                 "unapproved_ox_items": unapproved,
                 "markdown": md
             }))
+        }
+        "memory_search_requests" => {
+            let q = args["query"]
+                .as_str()
+                .ok_or_else(|| "query 문자열이 필요합니다.".to_string())?;
+            let project_ab = args["project_ab"].as_str();
+            let rounds = args["rounds"].as_u64().unwrap_or(3) as usize;
+            let budget = args["budget_tokens"].as_u64().unwrap_or(10_000) as usize;
+            let rep = store
+                .search_memory_vault(uid, q, project_ab, rounds, budget)
+                .await?;
+            Ok(serde_json::to_value(rep).unwrap_or_default())
+        }
+        "memory_list_requests" => {
+            let ws = store.get_authoring_workspace(uid).await?;
+            let filter_ab = args["project_ab"].as_str().map(|s| s.trim().to_uppercase());
+            let sheets: Vec<_> = ws
+                .request_sheets
+                .into_iter()
+                .filter(|s| {
+                    filter_ab
+                        .as_ref()
+                        .filter(|ab| !ab.is_empty())
+                        .is_none_or(|ab| &s.project_ab == ab)
+                })
+                .collect();
+            Ok(json!({
+                "projects": ws.projects,
+                "request_count": sheets.len(),
+                "requests": sheets
+            }))
+        }
+        "memory_open_request" => {
+            let code = args["code"]
+                .as_str()
+                .ok_or_else(|| "요청서 code가 필요합니다 (예: 0-01000001).".to_string())?;
+            let (sheet, raw_md) = store.open_request_sheet_markdown(uid, code).await?;
+            Ok(json!({
+                "request_sheet": sheet,
+                "standalone_markdown": raw_md
+            }))
+        }
+        "memory_submit_request_draft" => {
+            let md = args["markdown"]
+                .as_str()
+                .ok_or_else(|| "markdown 본문이 필요합니다.".to_string())?;
+            let code = args["code"].as_str();
+            let ab = args["project_ab"].as_str().unwrap_or("01");
+            let cd = args["template_cd"].as_str().unwrap_or("01");
+            let agent = args["agent_name"].as_str().unwrap_or("Web MCP Agent");
+            let force = args["force_direct_replace"].as_bool().unwrap_or(false);
+            store
+                .apply_mcp_agent_markdown_for_request(uid, code, ab, cd, md, agent, force)
+                .await
         }
         _ => Err(format!("알 수 없는 도구 이름입니다: {}", name)),
     }

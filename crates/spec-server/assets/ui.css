@@ -299,8 +299,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .field label {
@@ -493,6 +495,514 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .pkg-drawer-body textarea {
   width: 100%;
   font-size: 12.5px;
+}
+
+/* ── Authoring Room (Red-Box: 36진수 요청서 · 5줄 자동확장 대화창 · 1~3차 기억검색) ── */
+.authoring-room {
+  margin-bottom: 16px;
+  padding: 16px;
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-card);
+  background: var(--bg);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+
+.authoring-room-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.authoring-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.authoring-title-row h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.code-pill {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.authoring-file-hint {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.authoring-project-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.authoring-project-bar select {
+  max-width: 220px;
+}
+
+.authoring-project-bar input {
+  width: 210px;
+  max-width: 100%;
+}
+
+.authoring-note-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.authoring-note-bar select {
+  width: 100%;
+  min-width: 0;
+}
+
+.prose-label-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.prose-rows-meta {
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.prose-dialog-textarea {
+  width: 100%;
+  font-size: 15px;
+  line-height: 1.6;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  overflow-y: hidden;
+  resize: none;
+  transition: height 120ms ease;
+}
+
+.authoring-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.authoring-scope-hint {
+  margin: 0 0 0 auto;
+  font-size: 12.5px;
+}
+
+.linked-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.linked-doc-pill {
+  min-height: 36px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+}
+
+/* ── 1~3차 요청서 기억보관소 검색 서랍 ── */
+.memory-search-drawer {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.memory-search-drawer summary {
+  cursor: pointer;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-sec);
+}
+
+.memory-search-body {
+  margin-top: 10px;
+  display: grid;
+  gap: 10px;
+}
+
+.memory-search-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.memory-scope-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-sec);
+  cursor: pointer;
+  white-space: nowrap;
+  padding: 0 6px;
+}
+
+.memory-scope-check input {
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  accent-color: var(--accent);
+}
+
+.memory-results {
+  display: grid;
+  gap: 8px;
+}
+
+.memory-hit-card {
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-ctrl);
+  display: grid;
+  gap: 6px;
+}
+
+.memory-hit-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.memory-hit-prose {
+  font-size: 13.5px;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.memory-linked-excerpt {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--text-sec);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ── 00~06 Project Document Suite Cards & Guide Drawer ── */
+.author-left-col {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  min-width: 0;
+}
+
+.suite-box {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctrl);
+  background: var(--surface-alt);
+  display: grid;
+  gap: 10px;
+}
+
+.suite-box-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+}
+
+.suite-box-head .hint {
+  margin: 0;
+}
+
+.suite-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px;
+}
+
+.suite-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px;
+  min-height: 56px;
+  padding: 8px 10px;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.suite-card[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.suite-card-top {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.suite-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.guide-drawer {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctrl);
+  background: var(--surface);
+  padding: 10px 14px;
+}
+
+.guide-drawer summary {
+  cursor: pointer;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.guide-drawer-body {
+  margin-top: 12px;
+}
+
+/* ── Blue-Box Switch (마크다운 원문 <-> 구문보기 문서) & Rendered Spec View ── */
+.editor-head-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.view-mode-switch {
+  display: inline-flex;
+  padding: 3px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-ctrl);
+  gap: 2px;
+}
+
+.mode-switch-btn {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-sec);
+}
+
+.mode-switch-btn[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--line-strong);
+  font-weight: 600;
+}
+
+.doc-rendered-view {
+  padding: 20px;
+  min-height: 440px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: hidden;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-ctrl);
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.doc-rendered-view h1 {
+  margin: 0 0 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-strong);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.doc-rendered-view h2 {
+  margin: 22px 0 10px;
+  padding-left: 10px;
+  border-left: 3px solid var(--accent);
+  font-size: 16.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.doc-rendered-view h3 {
+  margin: 16px 0 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-sec);
+}
+
+.doc-rendered-view p {
+  margin: 0 0 10px;
+}
+
+.doc-rendered-view ul,
+.doc-rendered-view ol {
+  margin: 0 0 12px;
+  padding-left: 20px;
+}
+
+.doc-rendered-view li {
+  margin-bottom: 6px;
+}
+
+.doc-rendered-view .md-check-list {
+  list-style: none;
+  padding-left: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.doc-rendered-view .md-check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.doc-rendered-view .md-check-item.is-pending {
+  border-left: 3px solid var(--warn);
+}
+
+.doc-rendered-view .md-check-box {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12.5px;
+  color: var(--accent);
+  font-weight: 600;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.doc-rendered-view code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-alt);
+  font-size: 12.5px;
+}
+
+.doc-rendered-view pre {
+  margin: 0 0 12px;
+  padding: 12px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.doc-rendered-view pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.doc-rendered-view blockquote {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--warn);
+  background: var(--surface-alt);
+  border-radius: 0 6px 6px 0;
+  color: var(--text-sec);
+  font-size: 13.5px;
+}
+
+.doc-rendered-view hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 16px 0;
+}
+
+.md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: 0 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.md-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.md-table-wrap th,
+.md-table-wrap td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.md-table-wrap th {
+  background: var(--surface-alt);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.md-table-wrap tr:last-child td {
+  border-bottom: 0;
 }
 
 /* ── Live WASM Token Density Gauge ── */
@@ -1103,9 +1613,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .alert-err { background: var(--danger-soft); color: var(--danger); }
 .alert-ok { background: var(--accent-soft); color: var(--accent); }
 
-/* ── Tablet Breakpoint (<= 1024px) ── */
-@media (max-width: 1024px) {
-  .split-editor, .ox-diff, .tag.danger {
+.tag.danger {
   background: var(--danger-soft);
   color: var(--danger);
 }
@@ -1174,10 +1682,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   color: var(--text-sec);
 }
 
-.key-vault-grid {
+/* ── Tablet Breakpoint (<= 1024px) ── */
+@media (max-width: 1024px) {
+  .split-editor,
+  .ox-diff,
+  .key-vault-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .brain-grid, .team-add-form {
+  .brain-grid,
+  .team-add-form {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -1297,6 +1810,56 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   .btn-link-outline {
     width: 100%;
     max-width: 100%;
+  }
+
+  .authoring-project-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    width: 100%;
+  }
+  .authoring-project-bar select,
+  .authoring-project-bar input,
+  .authoring-project-bar button {
+    width: 100%;
+    max-width: 100%;
+  }
+  .authoring-note-bar,
+  .memory-search-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .authoring-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .authoring-actions button {
+    width: 100%;
+  }
+  .authoring-scope-hint {
+    margin: 0;
+  }
+  .prose-dialog-textarea,
+  .authoring-project-bar input,
+  .authoring-project-bar select,
+  .authoring-note-bar select,
+  #memory-query-input {
+    font-size: 16px;
+  }
+  .editor-head-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .view-mode-switch {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    width: 100%;
+  }
+  .mode-switch-btn {
+    min-height: 44px;
+    width: 100%;
+  }
+  .doc-rendered-view {
+    padding: 14px;
+    min-height: 260px;
   }
 
   .editor-textarea {

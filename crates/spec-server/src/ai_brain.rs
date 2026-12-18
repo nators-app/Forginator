@@ -798,7 +798,7 @@ async fn call_gemini_or_agy_cli(
                     .await;
             }
             if let Ok(Ok(out)) =
-                tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await
+                tokio::time::timeout(Duration::from_secs(65), child.wait_with_output()).await
             {
                 if out.status.success() {
                     let text = String::from_utf8_lossy(&out.stdout);
@@ -997,4 +997,367 @@ async fn call_anthropic_api(
         .ok_or_else(|| "응답 텍스트 없음".to_string())?;
     let items = parse_ai_json_output(text).ok_or_else(|| "JSON 파싱 실패".to_string())?;
     Ok((format!("{} (Server API)", profile.summary_badge()), items))
+}
+
+/// 산문 요청서 + 1~3차 기억검색 복원 맥락 + 패키지 양식을 받아
+/// AWS에 설치된 CLI(agy / gemini / claude) 또는 원격 격리 금고 API로 기획서 마크다운 원문을 작성합니다.
+pub async fn generate_spec_markdown_with_brain(
+    http: &Client,
+    keys: &JitBrainKeys,
+    profile_req: &BrainProfileReq,
+    compiled_draft_prompt: &str,
+) -> Option<(String, String)> {
+    if cfg!(test) && std::env::var("FORGINATOR_TEST_LIVE_BRAIN").ok().as_deref() != Some("1") {
+        return None;
+    }
+    let profile = SanitizedBrainProfile::from_req(profile_req);
+    let prefer_cli = std::env::var("PREFER_CLI_BRAIN")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    match profile.family {
+        BrainFamily::Gemini => {
+            if prefer_cli {
+                if let Ok((agent, md)) =
+                    call_gemini_or_agy_cli_markdown(&profile, compiled_draft_prompt, keys).await
+                {
+                    return Some((agent, md));
+                }
+            }
+            if let Some(k) = &keys.gemini_key {
+                let ks = k.as_str().trim();
+                if !ks.is_empty() {
+                    if let Ok((agent, md)) =
+                        call_gemini_api_markdown(http, ks, &profile, compiled_draft_prompt).await
+                    {
+                        return Some((agent, md));
+                    }
+                }
+            }
+            if !prefer_cli {
+                if let Ok((agent, md)) =
+                    call_gemini_or_agy_cli_markdown(&profile, compiled_draft_prompt, keys).await
+                {
+                    return Some((agent, md));
+                }
+            }
+        }
+        BrainFamily::Claude => {
+            let try_cli_first = prefer_cli || profile.model_id == "opusplan";
+            if try_cli_first {
+                if let Ok((agent, md)) =
+                    call_claude_cli_markdown(&profile, compiled_draft_prompt, keys).await
+                {
+                    return Some((agent, md));
+                }
+            }
+            if let Some(k) = &keys.claude_key {
+                let ks = k.as_str().trim();
+                if !ks.is_empty() {
+                    if let Ok((agent, md)) =
+                        call_anthropic_api_markdown(http, ks, &profile, compiled_draft_prompt).await
+                    {
+                        return Some((agent, md));
+                    }
+                }
+            }
+            if !try_cli_first {
+                if let Ok((agent, md)) =
+                    call_claude_cli_markdown(&profile, compiled_draft_prompt, keys).await
+                {
+                    return Some((agent, md));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn normalize_ai_markdown_output(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("```markdown") {
+        s = rest.trim_start();
+        if let Some(inner) = s.strip_suffix("```") {
+            s = inner.trim();
+        }
+    } else if let Some(rest) = s.strip_prefix("```md") {
+        s = rest.trim_start();
+        if let Some(inner) = s.strip_suffix("```") {
+            s = inner.trim();
+        }
+    } else if let Some(rest) = s.strip_prefix("```") {
+        s = rest.trim_start();
+        if let Some(inner) = s.strip_suffix("```") {
+            s = inner.trim();
+        }
+    }
+    if s.chars().count() < 120 || !s.contains("# ") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+async fn call_claude_cli_markdown(
+    profile: &SanitizedBrainProfile,
+    prompt_text: &str,
+    keys: &JitBrainKeys,
+) -> Result<(String, String), String> {
+    let bin = std::env::var("CLAUDE_CLI_BIN").unwrap_or_else(|_| "claude".into());
+    if !cli_binary_exists(&bin) {
+        return Err("Claude CLI 미설치".into());
+    }
+    let instruction = match profile.effort {
+        ReasoningEffort::Extreme | ReasoningEffort::Max => {
+            "표준 입력(stdin)의 요청서와 패키지 양식을 바탕으로 완성된 기획서 마크다운 원문만 출력하세요. 설명 인사말 없이 `# 제목`부터 바로 시작하세요. ultrathink"
+        }
+        _ => "표준 입력(stdin)의 요청서와 패키지 양식을 바탕으로 완성된 기획서 마크다운 원문만 출력하세요. 설명 인사말 없이 `# 제목`부터 바로 시작하세요.",
+    };
+    let sandbox_dir = std::env::temp_dir().join("forginator-cli-empty");
+    let _ = tokio::fs::create_dir_all(&sandbox_dir).await;
+
+    let mut cmd = Command::new(&bin);
+    cmd.current_dir(&sandbox_dir)
+        .args([
+            "-p",
+            instruction,
+            "--model",
+            &profile.cli_model_arg,
+            "--effort",
+            profile.cli_effort_arg,
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--output-format",
+            "text",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ck) = &keys.claude_key {
+        cmd.env("ANTHROPIC_API_KEY", ck.as_str());
+    } else if keys.claude_env_blocked {
+        cmd.env_remove("ANTHROPIC_API_KEY");
+    }
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(prompt_text.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let out = tokio::time::timeout(Duration::from_secs(65), child.wait_with_output())
+        .await
+        .map_err(|_| "Claude CLI 시간 초과".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("Claude CLI 종료 오류".into());
+    }
+    let md = normalize_ai_markdown_output(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| "마크다운 형식 검증 실패".to_string())?;
+    Ok((format!("{} (Server CLI)", profile.summary_badge()), md))
+}
+
+async fn call_gemini_or_agy_cli_markdown(
+    profile: &SanitizedBrainProfile,
+    prompt_text: &str,
+    keys: &JitBrainKeys,
+) -> Result<(String, String), String> {
+    let agy_bin = std::env::var("AGY_CLI_BIN").unwrap_or_else(|_| "agy".into());
+    let sandbox_dir = std::env::temp_dir().join("forginator-cli-empty");
+    let _ = tokio::fs::create_dir_all(&sandbox_dir).await;
+    let instruction = "표준 입력(stdin)의 요청서와 패키지 양식을 바탕으로 완성된 기획서 마크다운 원문만 출력하세요. 설명 인사말 없이 `# 제목`부터 바로 시작하세요.";
+
+    if cli_binary_exists(&agy_bin) {
+        let mut agy_cmd = Command::new(&agy_bin);
+        agy_cmd
+            .current_dir(&sandbox_dir)
+            .args([
+                "-p",
+                instruction,
+                "--model",
+                &profile.agy_model_arg,
+                "--effort",
+                profile.cli_effort_arg,
+                "--mode",
+                "plan",
+                "--disable-slash-commands",
+                "--output-format",
+                "text",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(gk) = &keys.gemini_key {
+            agy_cmd.env("GEMINI_API_KEY", gk.as_str());
+        } else if keys.gemini_env_blocked {
+            agy_cmd.env_remove("GEMINI_API_KEY");
+        }
+        if let Ok(mut child) = agy_cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(prompt_text.as_bytes()).await;
+            }
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(Duration::from_secs(65), child.wait_with_output()).await
+            {
+                if out.status.success() {
+                    if let Some(md) =
+                        normalize_ai_markdown_output(&String::from_utf8_lossy(&out.stdout))
+                    {
+                        return Ok((format!("{} (AGY CLI)", profile.summary_badge()), md));
+                    }
+                }
+            }
+        }
+    }
+
+    let bin = std::env::var("GEMINI_CLI_BIN").unwrap_or_else(|_| "gemini".into());
+    if !cli_binary_exists(&bin) {
+        return Err("Gemini CLI 미설치".into());
+    }
+    let mut gem_cmd = Command::new(&bin);
+    gem_cmd
+        .current_dir(&sandbox_dir)
+        .args([
+            "--model",
+            &profile.cli_model_arg,
+            "-p",
+            instruction,
+            "--approval-mode",
+            "plan",
+            "--output-format",
+            "text",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(gk) = &keys.gemini_key {
+        gem_cmd.env("GEMINI_API_KEY", gk.as_str());
+    } else if keys.gemini_env_blocked {
+        gem_cmd.env_remove("GEMINI_API_KEY");
+    }
+    let mut child = gem_cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(prompt_text.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let out = tokio::time::timeout(Duration::from_secs(65), child.wait_with_output())
+        .await
+        .map_err(|_| "Gemini CLI 시간 초과".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("Gemini CLI 종료 오류".into());
+    }
+    let md = normalize_ai_markdown_output(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| "마크다운 형식 검증 실패".to_string())?;
+    Ok((format!("{} (Gemini CLI)", profile.summary_badge()), md))
+}
+
+async fn call_gemini_api_markdown(
+    http: &Client,
+    api_key: &str,
+    profile: &SanitizedBrainProfile,
+    prompt_text: &str,
+) -> Result<(String, String), String> {
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+        profile.api_model_id, api_key
+    );
+    let lvl = match profile.effort {
+        ReasoningEffort::Low => "LOW",
+        ReasoningEffort::Middle => "MEDIUM",
+        ReasoningEffort::Extreme | ReasoningEffort::Max => "XHIGH",
+        ReasoningEffort::High => "HIGH",
+    };
+    let body = json!({
+        "contents": [{ "parts": [{ "text": prompt_text }] }],
+        "generationConfig": {
+            "thinkingConfig": { "thinkingLevel": lvl }
+        }
+    });
+    let mut resp = http.post(&url).json(&body).send().await.map_err(|e| e.to_string())?;
+    if resp.status().as_u16() == 400 && lvl == "XHIGH" {
+        let fb = json!({
+            "contents": [{ "parts": [{ "text": prompt_text }] }],
+            "generationConfig": { "thinkingConfig": { "thinkingLevel": "HIGH" } }
+        });
+        resp = http.post(&url).json(&fb).send().await.map_err(|e| e.to_string())?;
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Gemini HTTP {}", resp.status()));
+    }
+    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let parts = val["candidates"][0]["content"]["parts"]
+        .as_array()
+        .ok_or_else(|| "응답 파트 없음".to_string())?;
+    let text = parts
+        .iter()
+        .rev()
+        .find(|p| p.get("thought").and_then(|t| t.as_bool()) != Some(true))
+        .and_then(|p| p["text"].as_str())
+        .or_else(|| parts.last().and_then(|p| p["text"].as_str()))
+        .ok_or_else(|| "응답 텍스트 없음".to_string())?;
+    let md = normalize_ai_markdown_output(text).ok_or_else(|| "마크다운 형식 검증 실패".to_string())?;
+    Ok((format!("{} (Server API)", profile.summary_badge()), md))
+}
+
+async fn call_anthropic_api_markdown(
+    http: &Client,
+    api_key: &str,
+    profile: &SanitizedBrainProfile,
+    prompt_text: &str,
+) -> Result<(String, String), String> {
+    let effort_str = match profile.effort {
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Middle => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Extreme => "xhigh",
+        ReasoningEffort::Max => "max",
+    };
+    let body = json!({
+        "model": profile.api_model_id,
+        "max_tokens": 16384,
+        "output_config": { "effort": effort_str },
+        "messages": [{ "role": "user", "content": prompt_text }]
+    });
+    let mut resp = http
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().as_u16() == 400 {
+        let legacy_body = json!({
+            "model": profile.api_model_id,
+            "max_tokens": 8192,
+            "messages": [{ "role": "user", "content": prompt_text }]
+        });
+        resp = http
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&legacy_body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Anthropic HTTP {}", resp.status()));
+    }
+    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let blocks = val["content"]
+        .as_array()
+        .ok_or_else(|| "응답 블록 없음".to_string())?;
+    let text = blocks
+        .iter()
+        .find(|b| b["type"].as_str() == Some("text"))
+        .and_then(|b| b["text"].as_str())
+        .or_else(|| blocks.first().and_then(|b| b["text"].as_str()))
+        .ok_or_else(|| "응답 텍스트 없음".to_string())?;
+    let md = normalize_ai_markdown_output(text).ok_or_else(|| "마크다운 형식 검증 실패".to_string())?;
+    Ok((format!("{} (Server API)", profile.summary_badge()), md))
 }

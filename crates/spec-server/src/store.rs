@@ -1,8 +1,8 @@
-use crate::ai_brain::BrainProfileReq;
+use crate::ai_brain::{generate_spec_markdown_with_brain, BrainProfileReq};
 use crate::security_shield::SecurityVaultController;
 use crate::tunnel_seal::{open_tunnel_token, seal_tunnel_token, AgentTunnelClaims};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::Utc;
+use chrono::{Datelike, Utc};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use reqwest::Client;
@@ -10,10 +10,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spec_core::{
-    build_ontology_packet_for_package, builtin_packages, embed_ox_proposals, estimate_tokens,
-    extract_ox_proposals, game_studio_package, item_key, parse_prd, strip_embedded_ox, to_markdown,
-    validate_custom_package, DocForScan, ItemKind, OntologyPacket, OxDecision, OxProposal,
-    ParsedItem, SpecPackage,
+    build_ontology_packet_for_package, builtin_packages, embed_ox_proposals, encode_base36_pair,
+    estimate_tokens, extract_ox_proposals, format_request_code, format_request_filename,
+    format_version_label, game_studio_package, item_key, normalize_pair_code, parse_prd,
+    render_request_sheet_markdown, sanitize_title_token, search_request_memory, strip_embedded_ox,
+    sync_overview_matrix_markdown, synthesize_template_draft_from_prose, to_markdown,
+    validate_custom_package, DocForScan, ItemKind, LinkedSpecChange, MemoryRequestSheet,
+    MemorySearchReport, OntologyPacket, OxDecision, OxPatchItem, OxProposal, ParsedItem,
+    SpecPackage,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -89,11 +93,70 @@ pub struct DocCounts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub project_ab: String,
+    pub title: String,
+    pub package_id: String,
+    pub next_serial: u32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthoringWorkspaceState {
+    pub projects: Vec<ProjectRecord>,
+    pub request_sheets: Vec<MemoryRequestSheet>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveRequestDraftInput {
+    pub code: Option<String>,
+    pub project_ab: String,
+    pub project_title: Option<String>,
+    pub package_id: String,
+    pub template_cd: String,
+    pub prose_md: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecuteRequestInput {
+    pub code: Option<String>,
+    pub project_ab: String,
+    pub project_title: Option<String>,
+    pub package_id: String,
+    pub template_cd: String,
+    pub prose_md: String,
+    #[serde(default)]
+    pub force_direct_replace: bool,
+    #[serde(default)]
+    pub brain_profile: BrainProfileReq,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecuteRequestOutcome {
+    pub request_sheet: MemoryRequestSheet,
+    pub project: ProjectRecord,
+    pub primary_doc_id: Option<i64>,
+    pub affected_doc_ids: Vec<i64>,
+    pub ox_proposals_created: usize,
+    pub direct_docs_written: usize,
+    pub agent_used: String,
+    pub memory_used_tokens: usize,
+    pub memory_hits_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocRecord {
     pub id: i64,
     pub user_id: String,
     #[serde(default = "default_doc_package_id")]
     pub package_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_ab: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_cd: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version_label: String,
     pub title: String,
     pub file_name: Option<String>,
     pub source_md: String,
@@ -187,6 +250,12 @@ impl StoredAccount {
 struct UserVault {
     next_doc_id: i64,
     next_todo_id: i64,
+    #[serde(default)]
+    next_project_index: u32,
+    #[serde(default)]
+    projects: Vec<ProjectRecord>,
+    #[serde(default)]
+    request_sheets: Vec<MemoryRequestSheet>,
     docs: Vec<DocRecord>,
     todos: Vec<TodoRecord>,
     #[serde(default)]
@@ -348,6 +417,40 @@ impl AppStore {
         self.data_dir
             .join("users")
             .join(format!("vault_{}.json", &safe_id[..24]))
+    }
+
+    fn user_requests_dir(&self, uid: &str) -> PathBuf {
+        let safe_id = sha256_hex(uid);
+        self.data_dir
+            .join("users")
+            .join(format!("requests_{}", &safe_id[..24]))
+    }
+
+    async fn persist_request_sheet_md_file(
+        &self,
+        uid: &str,
+        sheet: &MemoryRequestSheet,
+        old_file_name: Option<&str>,
+    ) -> Result<(), String> {
+        let dir = self.user_requests_dir(uid);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| format!("요청서 보관 폴더 생성 실패: {}", e))?;
+        if let Some(prev) = old_file_name {
+            if !prev.is_empty() && prev != sheet.file_name {
+                let _ = tokio::fs::remove_file(dir.join(prev)).await;
+            }
+        }
+        let target = dir.join(&sheet.file_name);
+        let tmp = dir.join(format!("{}.tmp", sheet.file_name));
+        let md = render_request_sheet_markdown(sheet);
+        tokio::fs::write(&tmp, md.as_bytes())
+            .await
+            .map_err(|e| format!("요청서 임시 기록 실패: {}", e))?;
+        tokio::fs::rename(&tmp, &target)
+            .await
+            .map_err(|e| format!("요청서 원자적 저장 실패: {}", e))?;
+        Ok(())
     }
 
     async fn ensure_user_vault(&self, uid: &str) -> UserVault {
@@ -806,9 +909,9 @@ impl AppStore {
             .trim_end_matches("패키지")
             .trim();
         if base.ends_with("기획") {
-            format!("{}서 엔진 (11종 모두 실행)", base)
+            format!("{}서 엔진 (15종 모두 실행)", base)
         } else {
-            format!("{} 기획서 엔진 (11종 모두 실행)", base)
+            format!("{} 기획서 엔진 (15종 모두 실행)", base)
         }
     }
 
@@ -843,7 +946,7 @@ impl AppStore {
                     category_label: p.category_label,
                     description: p.summary,
                     templates_count: p.templates.len(),
-                    tools_count: 11,
+                    tools_count: 15,
                     active: is_active,
                     status_label: if is_active {
                         "적용됨 (연결됨)"
@@ -858,7 +961,7 @@ impl AppStore {
             endpoint_ready: true,
             active_package_id: active_id,
             active_engine_title: active_title,
-            tools_count: 11,
+            tools_count: 15,
             key_generation: vault.mcp_key_generation,
             engines,
         }
@@ -977,6 +1080,9 @@ impl AppStore {
                 id,
                 user_id: uid.to_string(),
                 package_id: pkg_clean.unwrap_or_else(default_doc_package_id),
+                project_ab: String::new(),
+                template_cd: String::new(),
+                version_label: String::new(),
                 title: parsed.title.clone(),
                 file_name,
                 source_md: embed_ox_proposals(&clean_input, &incoming_ox),
@@ -1178,7 +1284,47 @@ impl AppStore {
             clean_md = updated_prop.apply_approved_to(&clean_md);
         }
         let packed = embed_ox_proposals(&clean_md, &list);
-        let _ = self.upsert_prd_markdown(uid, doc.file_name, &packed).await?;
+        if !doc.project_ab.is_empty() && !doc.template_cd.is_empty() {
+            let parsed_after = parse_prd(&clean_md, &doc.title);
+            let next_ver = extract_version_token_from_title(&parsed_after.title)
+                .unwrap_or_else(|| doc.version_label.clone());
+            let _ = self
+                .upsert_project_spec_doc(
+                    uid,
+                    &doc.package_id,
+                    &doc.project_ab,
+                    &doc.template_cd,
+                    &next_ver,
+                    doc.file_name,
+                    &packed,
+                )
+                .await?;
+            // 해당 문서와 연결된 요청서의 상태를 applied 로 갱신
+            let mut v = self.ensure_user_vault(uid).await;
+            let mut touched_sheet: Option<MemoryRequestSheet> = None;
+            for sh in &mut v.request_sheets {
+                let mut hit = false;
+                for lc in &mut sh.linked_changes {
+                    if lc.doc_id == doc_id && lc.mode == "ox_proposed" && updated_prop.summary().git_ready {
+                        lc.mode = "updated".into();
+                        lc.doc_title = parsed_after.title.clone();
+                        lc.version_label = next_ver.clone();
+                        hit = true;
+                    }
+                }
+                if hit && sh.linked_changes.iter().all(|c| c.mode != "ox_proposed") {
+                    sh.status = "applied".into();
+                    sh.updated_at = Utc::now().to_rfc3339();
+                    touched_sheet = Some(sh.clone());
+                }
+            }
+            if let Some(sh) = touched_sheet {
+                let _ = self.persist_request_sheet_md_file(uid, &sh, None).await;
+                let _ = self.save_user_vault(uid, v).await;
+            }
+        } else {
+            let _ = self.upsert_prd_markdown(uid, doc.file_name, &packed).await?;
+        }
         Ok(updated_prop)
     }
 
@@ -1333,6 +1479,1077 @@ impl AppStore {
         let q = self.jobs.read().await;
         q.iter().filter(|j| j.user_id == uid).cloned().collect()
     }
+
+    // ── 기획서 작성방(Authoring Room) · 36진수 요청서 기억보관소 ────────
+    pub async fn get_authoring_workspace(&self, uid: &str) -> Result<AuthoringWorkspaceState, String> {
+        let mut vault = self.ensure_user_vault(uid).await;
+        if vault.projects.is_empty() {
+            let pkg_id = vault.active_mcp_package_id.clone();
+            let now = Utc::now();
+            let now_iso = now.to_rfc3339();
+            let yymmdd = format!("{:02}{:02}{:02}", now.year() % 100, now.month(), now.day());
+            let ab = "01".to_string();
+            let title = "신규 기획 프로젝트".to_string();
+            let ver = format_version_label(1);
+            let code = format_request_code(now.year(), &ab, "00", 1);
+            let fname = format_request_filename(&code, &yymmdd, &title, &ver);
+            let proj = ProjectRecord {
+                project_ab: ab.clone(),
+                title: title.clone(),
+                package_id: pkg_id.clone(),
+                next_serial: 2,
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            };
+            let sheet = MemoryRequestSheet {
+                code,
+                file_name: fname,
+                project_ab: ab,
+                project_title: title,
+                package_id: pkg_id,
+                template_cd: "00".into(),
+                serial_nnnn: 1,
+                version_label: ver,
+                yymmdd,
+                status: "draft".into(),
+                prose_md: String::new(),
+                ai_summary: String::new(),
+                linked_changes: Vec::new(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            };
+            vault.next_project_index = 2;
+            vault.projects.push(proj);
+            let _ = self.persist_request_sheet_md_file(uid, &sheet, None).await;
+            vault.request_sheets.push(sheet);
+            self.save_user_vault(uid, vault.clone()).await?;
+        }
+
+        let mut sheets = vault.request_sheets.clone();
+        sheets.sort_by(|a, b| {
+            a.project_ab
+                .cmp(&b.project_ab)
+                .then_with(|| b.serial_nnnn.cmp(&a.serial_nnnn))
+        });
+
+        Ok(AuthoringWorkspaceState {
+            projects: vault.projects,
+            request_sheets: sheets,
+        })
+    }
+
+    pub async fn create_project(
+        &self,
+        uid: &str,
+        raw_title: &str,
+        package_id: &str,
+    ) -> Result<(ProjectRecord, MemoryRequestSheet), String> {
+        let _ = self.get_authoring_workspace(uid).await?;
+        let mut vault = self.ensure_user_vault(uid).await;
+        if vault.projects.len() >= 1296 {
+            return Err("36진수 2자리(AB) 프로젝트 한도(1,296개)에 도달했습니다.".into());
+        }
+
+        // 01..ZZ(1..1295) 우선 할당 후 마지막 슬롯으로 00 사용 (총 1,296개)
+        let candidate_idx = vault.next_project_index.max(1);
+        let mut chosen_ab = None;
+        for step in 0..1296u32 {
+            let slot = ((candidate_idx + step) % 1296) as u32;
+            let ab = encode_base36_pair(slot);
+            if !vault.projects.iter().any(|p| p.project_ab == ab) {
+                chosen_ab = Some((slot, ab));
+                break;
+            }
+        }
+        let (used_slot, ab) =
+            chosen_ab.ok_or_else(|| "사용 가능한 프로젝트 코드(AB)가 없습니다.".to_string())?;
+        vault.next_project_index = used_slot.saturating_add(1) % 1296;
+
+        let pkgs = self.list_packages(uid).await;
+        let pkg_clean = if pkgs.iter().any(|p| p.id == package_id.trim()) {
+            package_id.trim().to_string()
+        } else {
+            default_doc_package_id()
+        };
+
+        let title = sanitize_title_token(raw_title);
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let yymmdd = format!("{:02}{:02}{:02}", now.year() % 100, now.month(), now.day());
+        let ver = format_version_label(1);
+        let code = format_request_code(now.year(), &ab, "00", 1);
+        let fname = format_request_filename(&code, &yymmdd, &title, &ver);
+
+        let proj = ProjectRecord {
+            project_ab: ab.clone(),
+            title: title.clone(),
+            package_id: pkg_clean.clone(),
+            next_serial: 2,
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        };
+        let sheet = MemoryRequestSheet {
+            code,
+            file_name: fname,
+            project_ab: ab,
+            project_title: title,
+            package_id: pkg_clean,
+            template_cd: "00".into(),
+            serial_nnnn: 1,
+            version_label: ver,
+            yymmdd,
+            status: "draft".into(),
+            prose_md: String::new(),
+            ai_summary: String::new(),
+            linked_changes: Vec::new(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso,
+        };
+
+        self.persist_request_sheet_md_file(uid, &sheet, None).await?;
+        vault.projects.push(proj.clone());
+        vault.request_sheets.push(sheet.clone());
+        self.save_user_vault(uid, vault).await?;
+        Ok((proj, sheet))
+    }
+
+    /// `새 노트 추가` — 기존 요청서(.md)와 절대 합치지 않고 `v.0.0.02`, `v.0.0.03` 별도 `.md` 요청서를 새로 생성합니다.
+    pub async fn add_new_request_note(
+        &self,
+        uid: &str,
+        project_ab: &str,
+        template_cd: &str,
+    ) -> Result<MemoryRequestSheet, String> {
+        let _ = self.get_authoring_workspace(uid).await?;
+        let mut vault = self.ensure_user_vault(uid).await;
+        let ab = normalize_pair_code(project_ab, "01");
+        let cd = normalize_pair_code(template_cd, "00");
+
+        let proj_idx = vault
+            .projects
+            .iter()
+            .position(|p| p.project_ab == ab)
+            .ok_or_else(|| "대상 프로젝트를 찾을 수 없습니다.".to_string())?;
+
+        let serial = vault.projects[proj_idx].next_serial.max(1);
+        if serial > 9999 {
+            return Err("프로젝트당 요청서 일련번호 한도(9,999건)에 도달했습니다.".into());
+        }
+        vault.projects[proj_idx].next_serial = serial + 1;
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        vault.projects[proj_idx].updated_at = now_iso.clone();
+
+        let p_title = vault.projects[proj_idx].title.clone();
+        let p_pkg = vault.projects[proj_idx].package_id.clone();
+        let yymmdd = format!("{:02}{:02}{:02}", now.year() % 100, now.month(), now.day());
+        let ver = format_version_label(serial);
+        let code = format_request_code(now.year(), &ab, &cd, serial);
+        let fname = format_request_filename(&code, &yymmdd, &p_title, &ver);
+
+        let sheet = MemoryRequestSheet {
+            code,
+            file_name: fname,
+            project_ab: ab,
+            project_title: p_title,
+            package_id: p_pkg,
+            template_cd: cd,
+            serial_nnnn: serial,
+            version_label: ver,
+            yymmdd,
+            status: "draft".into(),
+            prose_md: String::new(),
+            ai_summary: String::new(),
+            linked_changes: Vec::new(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso,
+        };
+
+        self.persist_request_sheet_md_file(uid, &sheet, None).await?;
+        vault.request_sheets.push(sheet.clone());
+        self.save_user_vault(uid, vault).await?;
+        Ok(sheet)
+    }
+
+    /// `임시저장` — 이미 실행 완료된 과거 요청서(applied/ox_pending)는 보존하고,
+    /// 초안(draft) 상태 요청서만 갱신하거나 자동으로 새 버전 요청서(.md)를 분리 생성해 저장합니다.
+    pub async fn save_request_draft(
+        &self,
+        uid: &str,
+        input: SaveRequestDraftInput,
+    ) -> Result<(ProjectRecord, MemoryRequestSheet), String> {
+        let _ = self.get_authoring_workspace(uid).await?;
+        let mut vault = self.ensure_user_vault(uid).await;
+        let ab = normalize_pair_code(&input.project_ab, "01");
+        let cd = normalize_pair_code(&input.template_cd, "00");
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let yymmdd = format!("{:02}{:02}{:02}", now.year() % 100, now.month(), now.day());
+
+        let proj_idx = vault
+            .projects
+            .iter()
+            .position(|p| p.project_ab == ab)
+            .ok_or_else(|| "대상 프로젝트를 찾을 수 없습니다.".to_string())?;
+
+        if let Some(raw_t) = &input.project_title {
+            if !raw_t.trim().is_empty() {
+                vault.projects[proj_idx].title = sanitize_title_token(raw_t);
+            }
+        }
+        if !input.package_id.trim().is_empty() {
+            vault.projects[proj_idx].package_id = input.package_id.trim().to_string();
+        }
+        vault.projects[proj_idx].updated_at = now_iso.clone();
+        let proj = vault.projects[proj_idx].clone();
+
+        // 기존 초안(draft) 찾기
+        let draft_pos = if let Some(req_code) = input.code.as_deref() {
+            vault
+                .request_sheets
+                .iter()
+                .position(|s| s.code == req_code.trim() && s.project_ab == ab && s.status == "draft")
+        } else {
+            vault
+                .request_sheets
+                .iter()
+                .rposition(|s| s.project_ab == ab && s.status == "draft")
+        };
+
+        let saved_sheet = if let Some(pos) = draft_pos {
+            let old_fname = vault.request_sheets[pos].file_name.clone();
+            let serial = vault.request_sheets[pos].serial_nnnn;
+            let ver = vault.request_sheets[pos].version_label.clone();
+            let new_code = format_request_code(now.year(), &ab, &cd, serial);
+            let new_fname = format_request_filename(&new_code, &yymmdd, &proj.title, &ver);
+
+            vault.request_sheets[pos].code = new_code;
+            vault.request_sheets[pos].file_name = new_fname;
+            vault.request_sheets[pos].project_title = proj.title.clone();
+            vault.request_sheets[pos].package_id = proj.package_id.clone();
+            vault.request_sheets[pos].template_cd = cd;
+            vault.request_sheets[pos].prose_md = input.prose_md;
+            vault.request_sheets[pos].updated_at = now_iso;
+            let sh = vault.request_sheets[pos].clone();
+            self.persist_request_sheet_md_file(uid, &sh, Some(&old_fname))
+                .await?;
+            sh
+        } else {
+            // 과거 확정 요청서를 건드리지 않고 새 일련번호·새 버전 파일로 분리 저장
+            let serial = vault.projects[proj_idx].next_serial.max(1);
+            vault.projects[proj_idx].next_serial = serial + 1;
+            let ver = format_version_label(serial);
+            let new_code = format_request_code(now.year(), &ab, &cd, serial);
+            let new_fname = format_request_filename(&new_code, &yymmdd, &proj.title, &ver);
+            let sh = MemoryRequestSheet {
+                code: new_code,
+                file_name: new_fname,
+                project_ab: ab,
+                project_title: proj.title.clone(),
+                package_id: proj.package_id.clone(),
+                template_cd: cd,
+                serial_nnnn: serial,
+                version_label: ver,
+                yymmdd,
+                status: "draft".into(),
+                prose_md: input.prose_md,
+                ai_summary: String::new(),
+                linked_changes: Vec::new(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            };
+            self.persist_request_sheet_md_file(uid, &sh, None).await?;
+            vault.request_sheets.push(sh.clone());
+            sh
+        };
+
+        let updated_proj = vault.projects[proj_idx].clone();
+        self.save_user_vault(uid, vault).await?;
+        Ok((updated_proj, saved_sheet))
+    }
+
+    pub async fn open_request_sheet_markdown(
+        &self,
+        uid: &str,
+        code: &str,
+    ) -> Result<(MemoryRequestSheet, String), String> {
+        let vault = self.ensure_user_vault(uid).await;
+        let sheet = vault
+            .request_sheets
+            .into_iter()
+            .find(|s| s.code.eq_ignore_ascii_case(code.trim()))
+            .ok_or_else(|| "해당 코드의 요청서를 찾을 수 없습니다.".to_string())?;
+        let path = self.user_requests_dir(uid).join(&sheet.file_name);
+        let md = match tokio::fs::read_to_string(&path).await {
+            Ok(txt) => txt,
+            Err(_) => {
+                let rendered = render_request_sheet_markdown(&sheet);
+                let _ = self.persist_request_sheet_md_file(uid, &sheet, None).await;
+                rendered
+            }
+        };
+        Ok((sheet, md))
+    }
+
+    pub async fn search_memory_vault(
+        &self,
+        uid: &str,
+        query: &str,
+        project_ab: Option<&str>,
+        rounds: usize,
+        budget_tokens: usize,
+    ) -> Result<MemorySearchReport, String> {
+        let vault = self.ensure_user_vault(uid).await;
+        let live_docs: Vec<(i64, String, String)> = vault
+            .docs
+            .iter()
+            .map(|d| (d.id, d.title.clone(), strip_embedded_ox(&d.source_md)))
+            .collect();
+        Ok(search_request_memory(
+            query,
+            &vault.request_sheets,
+            &live_docs,
+            project_ab,
+            rounds,
+            budget_tokens,
+        ))
+    }
+
+    pub async fn upsert_project_spec_doc(
+        &self,
+        uid: &str,
+        package_id: &str,
+        project_ab: &str,
+        template_cd: &str,
+        version_label: &str,
+        file_name: Option<String>,
+        raw_markdown: &str,
+    ) -> Result<DocRecord, String> {
+        let (clean_input, incoming_ox) = extract_ox_proposals(raw_markdown);
+        let parsed = parse_prd(&clean_input, file_name.as_deref().unwrap_or("기획 문서"));
+        let now = Utc::now().to_rfc3339();
+
+        let mut vault = self.ensure_user_vault(uid).await;
+        let doc_idx = vault
+            .docs
+            .iter()
+            .position(|d| d.project_ab == project_ab && d.template_cd == template_cd)
+            .or_else(|| vault.docs.iter().position(|d| d.title == parsed.title));
+
+        let doc_record = if let Some(idx) = doc_idx {
+            let (_, mut prev_ox) = extract_ox_proposals(&vault.docs[idx].source_md);
+            for p in incoming_ox {
+                if let Some(pos) = prev_ox.iter().position(|x| x.proposal_id == p.proposal_id) {
+                    prev_ox[pos] = p;
+                } else {
+                    prev_ox.push(p);
+                }
+            }
+            vault.docs[idx].package_id = package_id.to_string();
+            vault.docs[idx].project_ab = project_ab.to_string();
+            vault.docs[idx].template_cd = template_cd.to_string();
+            vault.docs[idx].version_label = version_label.to_string();
+            vault.docs[idx].title = parsed.title.clone();
+            if file_name.is_some() {
+                vault.docs[idx].file_name = file_name;
+            }
+            vault.docs[idx].source_md = embed_ox_proposals(&clean_input, &prev_ox);
+            vault.docs[idx].updated_at = now.clone();
+            vault.docs[idx].clone()
+        } else {
+            vault.next_doc_id += 1;
+            let id = vault.next_doc_id;
+            let rec = DocRecord {
+                id,
+                user_id: uid.to_string(),
+                package_id: package_id.to_string(),
+                project_ab: project_ab.to_string(),
+                template_cd: template_cd.to_string(),
+                version_label: version_label.to_string(),
+                title: parsed.title.clone(),
+                file_name,
+                source_md: embed_ox_proposals(&clean_input, &incoming_ox),
+                updated_at: now.clone(),
+            };
+            vault.docs.push(rec.clone());
+            rec
+        };
+
+        for item in &parsed.items {
+            let k = item_key(item.code.as_deref(), &item.title);
+            if let Some(existing) = vault.todos.iter_mut().find(|t| {
+                t.doc_id == Some(doc_record.id) && item_key(t.code.as_deref(), &t.title) == k
+            }) {
+                if item.is_done && !existing.is_done {
+                    existing.is_done = true;
+                }
+                if existing.note.is_none() && item.note.is_some() {
+                    existing.note = item.note.clone();
+                }
+            } else {
+                vault.next_todo_id += 1;
+                let tid = vault.next_todo_id;
+                vault.todos.push(TodoRecord {
+                    id: tid,
+                    user_id: uid.to_string(),
+                    doc_id: Some(doc_record.id),
+                    title: item.title.clone(),
+                    is_done: item.is_done,
+                    due_date: None,
+                    kind: item.kind.as_str().to_string(),
+                    code: item.code.clone(),
+                    note: item.note.clone(),
+                    section: Some(item.section.clone()),
+                    created_at: now.clone(),
+                });
+            }
+        }
+
+        self.save_user_vault(uid, vault).await?;
+        Ok(doc_record)
+    }
+
+    /// 산문 요청서를 실행해 00~06 기획서 초안을 작성하거나 기존 문서에 OX 수정안을 상정하고,
+    /// 요청서(.md)에 변경된 기획서 구역을 연결해 기억보관소에 봉인합니다.
+    pub async fn execute_request_sheet(
+        &self,
+        uid: &str,
+        input: ExecuteRequestInput,
+    ) -> Result<ExecuteRequestOutcome, String> {
+        let prose_trimmed = input.prose_md.trim().to_string();
+        if prose_trimmed.chars().count() < 4 {
+            return Err("요청서에 기획 의도나 변경할 내용을 한 줄 이상 적어 주세요.".into());
+        }
+
+        let (proj, mut sheet) = self
+            .save_request_draft(
+                uid,
+                SaveRequestDraftInput {
+                    code: input.code.clone(),
+                    project_ab: input.project_ab.clone(),
+                    project_title: input.project_title.clone(),
+                    package_id: input.package_id.clone(),
+                    template_cd: input.template_cd.clone(),
+                    prose_md: prose_trimmed.clone(),
+                },
+            )
+            .await?;
+
+        let pkgs = self.list_packages(uid).await;
+        let pkg = pkgs
+            .into_iter()
+            .find(|p| p.id == proj.package_id)
+            .unwrap_or_else(game_studio_package);
+
+        // 1~3차 기억검색으로 이전 요청서 및 연결된 기획서 구역을 약 1만 토큰 예산 내로 복원
+        let vault_snapshot = self.ensure_user_vault(uid).await;
+        let prior_sheets: Vec<MemoryRequestSheet> = vault_snapshot
+            .request_sheets
+            .iter()
+            .filter(|s| s.code != sheet.code)
+            .cloned()
+            .collect();
+        let live_docs: Vec<(i64, String, String)> = vault_snapshot
+            .docs
+            .iter()
+            .map(|d| (d.id, d.title.clone(), strip_embedded_ox(&d.source_md)))
+            .collect();
+        let mem_report = search_request_memory(
+            &prose_trimmed,
+            &prior_sheets,
+            &live_docs,
+            Some(&proj.project_ab),
+            3,
+            10_000,
+        );
+
+        // Q1 확정 규칙:
+        // - CD == "00" 선택 시: 패키지의 모든 하위 양식(01..0N)을 생성/갱신한 뒤 00_개요까지 일괄 동기화
+        // - CD != "00" 선택 시: 해당 단일 양식(CD)만 집중 작성/갱신하고 00_개요 버전표만 자동 동기화
+        let target_templates: Vec<spec_core::SpecTemplate> = if sheet.template_cd == "00" {
+            pkg.templates
+                .iter()
+                .filter(|t| t.code != "00")
+                .cloned()
+                .collect()
+        } else {
+            pkg.templates
+                .iter()
+                .filter(|t| t.code == sheet.template_cd)
+                .cloned()
+                .collect()
+        };
+
+        let jit_keys = self.security_vault.checkout_jit_keys_for_review().await;
+        let exec_started = std::time::Instant::now();
+        let mut agent_used = String::from("내장 온톨로지 초안 합성기 (서버 CLI/API 대기 모드)");
+        let mut linked_changes: Vec<LinkedSpecChange> = Vec::new();
+        let mut affected_doc_ids: Vec<i64> = Vec::new();
+        let mut primary_doc_id: Option<i64> = None;
+        let mut ox_proposals_created = 0usize;
+        let mut direct_docs_written = 0usize;
+
+        for tpl in &target_templates {
+            let cur_vault = self.ensure_user_vault(uid).await;
+            let existing_doc = cur_vault
+                .docs
+                .iter()
+                .find(|d| d.project_ab == proj.project_ab && d.template_cd == tpl.code)
+                .cloned();
+
+            let target_ver = sheet.version_label.clone();
+            let doc_title_target = tpl.format_doc_title(&proj.title, &target_ver, "초안");
+
+            let draft_prompt = build_ai_drafting_prompt(
+                &pkg,
+                tpl,
+                &proj.title,
+                &target_ver,
+                &sheet.code,
+                &prose_trimmed,
+                existing_doc
+                    .as_ref()
+                    .map(|d| strip_embedded_ox(&d.source_md))
+                    .as_deref(),
+                &mem_report.recovered_context_md,
+            );
+
+            let drafted_md = if exec_started.elapsed() < std::time::Duration::from_secs(70) {
+                if let Some((badge, ai_md)) = generate_spec_markdown_with_brain(
+                    &self.http,
+                    &jit_keys,
+                    &input.brain_profile,
+                    &draft_prompt,
+                )
+                .await
+                {
+                    agent_used = badge;
+                    ensure_markdown_title(&ai_md, &doc_title_target)
+                } else {
+                    synthesize_template_draft_from_prose(
+                        &pkg,
+                        tpl,
+                        &proj.title,
+                        &target_ver,
+                        &sheet.code,
+                        &prose_trimmed,
+                        &[],
+                    )
+                }
+            } else {
+                synthesize_template_draft_from_prose(
+                    &pkg,
+                    tpl,
+                    &proj.title,
+                    &target_ver,
+                    &sheet.code,
+                    &prose_trimmed,
+                    &[],
+                )
+            };
+
+            let parsed_draft = parse_prd(&drafted_md, &doc_title_target);
+
+            // Q2 확정 규칙:
+            // - 첫 생성(기존 문서 없음) 또는 `force_direct_replace == true` 이면 본문에 바로 반영
+            // - 이미 저장된 문서를 고치는 후속 요청서(v.0.0.02+)이면 OX 수정안 검토로 먼저 상정
+            if let Some(existing) = existing_doc.as_ref().filter(|_| !input.force_direct_replace) {
+                let old_clean = strip_embedded_ox(&existing.source_md);
+                let ox_items =
+                    build_section_ox_items(&old_clean, &drafted_md, &sheet.code, &target_ver);
+                let prop = OxProposal {
+                    proposal_id: format!("ox-req-{}-{}", sheet.code.to_lowercase(), tpl.code.to_lowercase()),
+                    doc_id: existing.id,
+                    doc_title: existing.title.clone(),
+                    agent_name: format!("{} · 요청서 {}", agent_used, sheet.code),
+                    created_at: Utc::now().to_rfc3339(),
+                    proposed_full_md: Some(drafted_md.clone()),
+                    items: ox_items,
+                };
+                let _ = self.save_ox_proposal(uid, prop).await?;
+                ox_proposals_created += 1;
+                if primary_doc_id.is_none() {
+                    primary_doc_id = Some(existing.id);
+                }
+                affected_doc_ids.push(existing.id);
+                linked_changes.push(LinkedSpecChange {
+                    doc_id: existing.id,
+                    template_cd: tpl.code.clone(),
+                    doc_title: existing.title.clone(),
+                    version_label: target_ver,
+                    mode: "ox_proposed".into(),
+                    changed_sections: parsed_draft.sections,
+                    section_excerpt_md: drafted_md.chars().take(1_800).collect(),
+                });
+            } else {
+                let is_new = existing_doc.is_none();
+                let fname = Some(format!("{}.md", doc_title_target.replace(' ', "_")));
+                let saved_doc = self
+                    .upsert_project_spec_doc(
+                        uid,
+                        &pkg.id,
+                        &proj.project_ab,
+                        &tpl.code,
+                        &target_ver,
+                        fname,
+                        &drafted_md,
+                    )
+                    .await?;
+                direct_docs_written += 1;
+                if primary_doc_id.is_none() {
+                    primary_doc_id = Some(saved_doc.id);
+                }
+                affected_doc_ids.push(saved_doc.id);
+                linked_changes.push(LinkedSpecChange {
+                    doc_id: saved_doc.id,
+                    template_cd: tpl.code.clone(),
+                    doc_title: saved_doc.title.clone(),
+                    version_label: target_ver,
+                    mode: if is_new { "created".into() } else { "updated".into() },
+                    changed_sections: parsed_draft.sections,
+                    section_excerpt_md: drafted_md.chars().take(1_800).collect(),
+                });
+            }
+        }
+
+        // 00_개요 및 개발자노트 버전 현황표 자동 생성·동기화
+        if let Some(ov_tpl) = pkg.templates.iter().find(|t| t.code == "00") {
+            let cur_vault = self.ensure_user_vault(uid).await;
+            let existing_ov = cur_vault
+                .docs
+                .iter()
+                .find(|d| d.project_ab == proj.project_ab && d.template_cd == "00")
+                .cloned();
+
+            let mut sibling_versions: Vec<(String, String, String, String)> = Vec::new();
+            for sub in pkg.templates.iter().filter(|t| t.code != "00") {
+                if let Some(d) = cur_vault
+                    .docs
+                    .iter()
+                    .find(|doc| doc.project_ab == proj.project_ab && doc.template_cd == sub.code)
+                {
+                    let (_, oxs) = extract_ox_proposals(&d.source_md);
+                    let has_pending_ox = oxs.iter().any(|p| p.summary().pending > 0);
+                    let st = if has_pending_ox {
+                        "OX 결재 대기".to_string()
+                    } else {
+                        "초안 반영".to_string()
+                    };
+                    sibling_versions.push((
+                        sub.code.clone(),
+                        d.title.clone(),
+                        if d.version_label.is_empty() {
+                            sheet.version_label.clone()
+                        } else {
+                            d.version_label.clone()
+                        },
+                        st,
+                    ));
+                } else {
+                    sibling_versions.push((
+                        sub.code.clone(),
+                        sub.format_doc_title(&proj.title, "미생성", ""),
+                        "-".into(),
+                        "미생성".into(),
+                    ));
+                }
+            }
+
+            let ov_md = sync_overview_matrix_markdown(
+                existing_ov
+                    .as_ref()
+                    .map(|d| strip_embedded_ox(&d.source_md))
+                    .unwrap_or_default()
+                    .as_str(),
+                &pkg,
+                &proj.title,
+                &sheet.version_label,
+                &sheet.code,
+                &prose_trimmed,
+                &sibling_versions,
+            );
+            let ov_title = ov_tpl.format_doc_title(&proj.title, &sheet.version_label, "초안");
+            let ov_doc = self
+                .upsert_project_spec_doc(
+                    uid,
+                    &pkg.id,
+                    &proj.project_ab,
+                    "00",
+                    &sheet.version_label,
+                    Some(format!("{}.md", ov_title.replace(' ', "_"))),
+                    &ov_md,
+                )
+                .await?;
+            if sheet.template_cd == "00" {
+                primary_doc_id = Some(ov_doc.id);
+                direct_docs_written += 1;
+            }
+            if !affected_doc_ids.contains(&ov_doc.id) {
+                affected_doc_ids.insert(0, ov_doc.id);
+            }
+            linked_changes.insert(
+                0,
+                LinkedSpecChange {
+                    doc_id: ov_doc.id,
+                    template_cd: "00".into(),
+                    doc_title: ov_doc.title.clone(),
+                    version_label: sheet.version_label.clone(),
+                    mode: if existing_ov.is_none() {
+                        "created".into()
+                    } else {
+                        "updated".into()
+                    },
+                    changed_sections: vec!["01~06 하위 문서 버전 현황 및 최신 반영 요약".into()],
+                    section_excerpt_md: ov_md.chars().take(1_400).collect(),
+                },
+            );
+        }
+
+        // 요청서 봉인 및 별도 `.md` 파일 갱신
+        sheet.status = if ox_proposals_created > 0 {
+            "ox_pending".into()
+        } else {
+            "applied".into()
+        };
+        sheet.ai_summary = if ox_proposals_created > 0 {
+            format!(
+                "{} 실행 -> 기존 문서 {}종에 OX 수정안 상정 (승인 시 {} 버전 확정)",
+                agent_used, ox_proposals_created, sheet.version_label
+            )
+        } else {
+            format!(
+                "{} 실행 -> 기획 문서 {}종 {} 초안 반영 완료",
+                agent_used, direct_docs_written, sheet.version_label
+            )
+        };
+        sheet.linked_changes = linked_changes;
+        sheet.updated_at = Utc::now().to_rfc3339();
+
+        self.persist_request_sheet_md_file(uid, &sheet, None).await?;
+        let mut vault_final = self.ensure_user_vault(uid).await;
+        if let Some(pos) = vault_final
+            .request_sheets
+            .iter()
+            .position(|s| s.code == sheet.code)
+        {
+            vault_final.request_sheets[pos] = sheet.clone();
+        } else {
+            vault_final.request_sheets.push(sheet.clone());
+        }
+        self.save_user_vault(uid, vault_final).await?;
+
+        Ok(ExecuteRequestOutcome {
+            request_sheet: sheet,
+            project: proj,
+            primary_doc_id,
+            affected_doc_ids,
+            ox_proposals_created,
+            direct_docs_written,
+            agent_used,
+            memory_used_tokens: mem_report.used_tokens,
+            memory_hits_count: mem_report.hits.len(),
+        })
+    }
+
+    /// 외부 웹 MCP 에이전트(Claude / Gemini / 로컬 CLI)가 요청서(Y-ABCDNNNN)를 읽고 작성한 마크다운 원문을
+    /// Q2 규칙(첫 초안 즉시 반영 / v.0.0.02+ OX 결재 상정)에 맞춰 반영하고 요청서 기억 링크를 갱신합니다.
+    pub async fn apply_mcp_agent_markdown_for_request(
+        &self,
+        uid: &str,
+        req_code: Option<&str>,
+        project_ab: &str,
+        template_cd: &str,
+        drafted_md: &str,
+        agent_name: &str,
+        force_direct_replace: bool,
+    ) -> Result<Value, String> {
+        let _ = self.get_authoring_workspace(uid).await?;
+        let ab = normalize_pair_code(project_ab, "01");
+        let cd = normalize_pair_code(template_cd, "01");
+        let vault = self.ensure_user_vault(uid).await;
+
+        let proj = vault
+            .projects
+            .iter()
+            .find(|p| p.project_ab == ab)
+            .cloned()
+            .ok_or_else(|| "대상 프로젝트를 찾을 수 없습니다.".to_string())?;
+
+        let mut sheet = if let Some(c) = req_code.filter(|s| !s.trim().is_empty()) {
+            vault
+                .request_sheets
+                .iter()
+                .find(|s| s.code.eq_ignore_ascii_case(c.trim()))
+                .cloned()
+                .ok_or_else(|| "지정한 요청서 코드를 찾을 수 없습니다.".to_string())?
+        } else {
+            vault
+                .request_sheets
+                .iter()
+                .rev()
+                .find(|s| s.project_ab == ab)
+                .cloned()
+                .ok_or_else(|| "연결할 요청서가 없습니다.".to_string())?
+        };
+
+        let pkgs = self.list_packages(uid).await;
+        let pkg = pkgs
+            .into_iter()
+            .find(|p| p.id == proj.package_id)
+            .unwrap_or_else(game_studio_package);
+        let tpl = pkg
+            .templates
+            .iter()
+            .find(|t| t.code == cd)
+            .or_else(|| pkg.templates.first())
+            .ok_or_else(|| "대상 문서 서식을 찾을 수 없습니다.".to_string())?;
+
+        let target_ver = sheet.version_label.clone();
+        let expected_title = tpl.format_doc_title(&proj.title, &target_ver, "초안");
+        let normalized_md = ensure_markdown_title(drafted_md, &expected_title);
+        let parsed = parse_prd(&normalized_md, &expected_title);
+
+        let existing_doc = vault
+            .docs
+            .iter()
+            .find(|d| d.project_ab == ab && d.template_cd == tpl.code)
+            .cloned();
+
+        let (doc_id, mode_str) = if let Some(existing) =
+            existing_doc.as_ref().filter(|_| !force_direct_replace && tpl.code != "00")
+        {
+            let old_clean = strip_embedded_ox(&existing.source_md);
+            let ox_items =
+                build_section_ox_items(&old_clean, &normalized_md, &sheet.code, &target_ver);
+            let prop = OxProposal {
+                proposal_id: format!(
+                    "ox-mcp-{}-{}",
+                    sheet.code.to_lowercase(),
+                    tpl.code.to_lowercase()
+                ),
+                doc_id: existing.id,
+                doc_title: existing.title.clone(),
+                agent_name: format!("{} · 요청서 {}", agent_name, sheet.code),
+                created_at: Utc::now().to_rfc3339(),
+                proposed_full_md: Some(normalized_md.clone()),
+                items: ox_items,
+            };
+            let _ = self.save_ox_proposal(uid, prop).await?;
+            (existing.id, "ox_proposed")
+        } else {
+            let is_new = existing_doc.is_none();
+            let saved = self
+                .upsert_project_spec_doc(
+                    uid,
+                    &pkg.id,
+                    &ab,
+                    &tpl.code,
+                    &target_ver,
+                    Some(format!("{}.md", expected_title.replace(' ', "_"))),
+                    &normalized_md,
+                )
+                .await?;
+            (saved.id, if is_new { "created" } else { "updated" })
+        };
+
+        sheet.status = if mode_str == "ox_proposed" {
+            "ox_pending".into()
+        } else {
+            "applied".into()
+        };
+        sheet.ai_summary = format!(
+            "{} 반영 -> [{}] {} ({})",
+            agent_name, tpl.code, expected_title, mode_str
+        );
+        sheet
+            .linked_changes
+            .retain(|c| !(c.doc_id == doc_id && c.template_cd == tpl.code));
+        sheet.linked_changes.push(LinkedSpecChange {
+            doc_id,
+            template_cd: tpl.code.clone(),
+            doc_title: expected_title.clone(),
+            version_label: target_ver.clone(),
+            mode: mode_str.into(),
+            changed_sections: parsed.sections,
+            section_excerpt_md: normalized_md.chars().take(1_800).collect(),
+        });
+        sheet.updated_at = Utc::now().to_rfc3339();
+
+        self.persist_request_sheet_md_file(uid, &sheet, None).await?;
+        let mut v_after = self.ensure_user_vault(uid).await;
+        if let Some(pos) = v_after
+            .request_sheets
+            .iter()
+            .position(|s| s.code == sheet.code)
+        {
+            v_after.request_sheets[pos] = sheet.clone();
+        }
+        self.save_user_vault(uid, v_after).await?;
+
+        Ok(json!({
+            "status": mode_str,
+            "request_code": sheet.code,
+            "doc_id": doc_id,
+            "doc_title": expected_title,
+            "version_label": target_ver
+        }))
+    }
+}
+
+fn extract_version_token_from_title(title: &str) -> Option<String> {
+    for part in title.split(['_', ' ', '(', ')']) {
+        if part.starts_with("v.0.") {
+            return Some(part.to_string());
+        }
+    }
+    None
+}
+
+fn ensure_markdown_title(md: &str, expected_title: &str) -> String {
+    let mut lines: Vec<String> = md.lines().map(|l| l.to_string()).collect();
+    if let Some(first_h1) = lines.iter_mut().find(|l| l.trim_start().starts_with("# ")) {
+        *first_h1 = format!("# {}", expected_title);
+        lines.join("\n")
+    } else {
+        format!("# {}\n\n{}", expected_title, md.trim())
+    }
+}
+
+fn split_md_by_h2(md: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur_head = String::from("문서 머리말");
+    let mut cur_body = String::new();
+    for line in md.lines() {
+        if let Some(h) = line.trim_start().strip_prefix("## ") {
+            if !cur_body.trim().is_empty() {
+                out.push((cur_head.clone(), cur_body.trim().to_string()));
+            }
+            cur_head = h.trim().to_string();
+            cur_body.clear();
+        } else {
+            cur_body.push_str(line);
+            cur_body.push('\n');
+        }
+    }
+    if !cur_body.trim().is_empty() {
+        out.push((cur_head, cur_body.trim().to_string()));
+    }
+    out
+}
+
+fn build_section_ox_items(
+    old_md: &str,
+    new_md: &str,
+    request_code: &str,
+    target_ver: &str,
+) -> Vec<OxPatchItem> {
+    let old_secs = split_md_by_h2(old_md);
+    let new_secs = split_md_by_h2(new_md);
+    let mut items = Vec::new();
+
+    for (idx, (head, new_body)) in new_secs.iter().enumerate() {
+        if head == "문서 머리말" {
+            continue;
+        }
+        let old_body = old_secs
+            .iter()
+            .find(|(oh, _)| oh == head)
+            .map(|(_, b)| b.as_str())
+            .unwrap_or("");
+        if old_body.trim() == new_body.trim() {
+            continue;
+        }
+        items.push(OxPatchItem {
+            id: format!("OX-{:02}", items.len() + 1),
+            section: head.clone(),
+            code: Some(format!("REQ-{:02}", idx)),
+            summary: format!(
+                "[{} -> {}] '{}' 구역 보완안",
+                request_code, target_ver, head
+            ),
+            before_text: old_body.chars().take(600).collect(),
+            after_text: new_body.chars().take(900).collect(),
+            if_approved: format!(
+                "O 승인 시 '{}' 구역이 {} 요청서 기준으로 갱신됩니다.",
+                head, target_ver
+            ),
+            if_rejected: "X 반려 시 기존 구역 원문을 유지하고 반려 메모를 다음 요청 제약으로 남깁니다."
+                .into(),
+            decision: OxDecision::Pending,
+            author_note: None,
+        });
+    }
+
+    if items.is_empty() {
+        items.push(OxPatchItem {
+            id: "OX-01".into(),
+            section: "전체 문서 버전 갱신".into(),
+            code: Some("REQ-01".into()),
+            summary: format!("[{}] {} 버전 전체 초안 교체 승인", request_code, target_ver),
+            before_text: old_md.chars().take(500).collect(),
+            after_text: new_md.chars().take(800).collect(),
+            if_approved: format!("O 승인 시 문서 버전이 {}로 올라갑니다.", target_ver),
+            if_rejected: "X 반려 시 직전 버전을 그대로 유지합니다.".into(),
+            decision: OxDecision::Pending,
+            author_note: None,
+        });
+    }
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ai_drafting_prompt(
+    pkg: &SpecPackage,
+    tpl: &spec_core::SpecTemplate,
+    project_title: &str,
+    version_label: &str,
+    request_code: &str,
+    prose: &str,
+    existing_md: Option<&str>,
+    memory_context_md: &str,
+) -> String {
+    let target_title = tpl.format_doc_title(project_title, version_label, "초안");
+    let mut p = String::new();
+    p.push_str("당신은 실무 기획서 아키텍트입니다. 아래 규칙과 양식에 맞춰 완성된 한국어 마크다운 기획서 본문만 출력하세요.\n\n");
+    p.push_str("[절대 규칙]\n");
+    for hr in &pkg.hard_rules {
+        p.push_str(&format!("- {}\n", hr));
+    }
+    p.push_str("- 제3자 상용 게임·저작물의 고유 제목이나 이미지를 절대 인용하지 말고 순수 구조·수식·시스템 용어로만 서술한다.\n");
+    p.push_str(&format!("- 첫 줄은 반드시 `# {}` 로 시작한다.\n", target_title));
+    p.push_str("- 각 필수 구역은 `## 구역명`으로 작성하고 핵심 요구사항은 `- [ ] 코드 [P0] 내용`, 미확정 질문은 `- [ ] [미결] 질문` 형식을 사용한다.\n\n");
+
+    p.push_str(&format!(
+        "[대상 양식: {} (역할: {}, 권장 분량: {})]\n",
+        tpl.name, tpl.role, tpl.target_tokens
+    ));
+    for f in &tpl.fields {
+        p.push_str(&format!("- 필수 구역 `## {}`: {}\n", f.heading, f.prompt_hint));
+    }
+    p.push('\n');
+
+    if !memory_context_md.trim().is_empty()
+        && !memory_context_md.contains("저장된 요청서 기억 기록이 아직 없습니다")
+    {
+        p.push_str("[1~3차 요청서 기억보관소 복원 맥락]\n");
+        p.push_str(memory_context_md);
+        p.push_str("\n\n");
+    }
+
+    if let Some(prev) = existing_md {
+        if !prev.trim().is_empty() {
+            p.push_str("[현재 저장된 직전 버전 기획서 원문]\n");
+            let clipped: String = prev.chars().take(12_000).collect();
+            p.push_str(&clipped);
+            p.push_str("\n\n");
+        }
+    }
+
+    p.push_str(&format!(
+        "[이번 요청서 ({} · {}) 작성자 산문 원문]\n{}\n",
+        request_code, version_label, prose
+    ));
+    p
 }
 
 pub fn todo_to_parsed(t: &TodoRecord) -> ParsedItem {
@@ -1627,11 +2844,17 @@ fn seeded_cleanroom_vault(uid: &str) -> UserVault {
     UserVault {
         next_doc_id: 2,
         next_todo_id: tid,
+        next_project_index: 1,
+        projects: Vec::new(),
+        request_sheets: Vec::new(),
         docs: vec![
             DocRecord {
                 id: 1,
                 user_id: uid.to_string(),
                 package_id: "game-studio".into(),
+                project_ab: String::new(),
+                template_cd: String::new(),
+                version_label: String::new(),
                 title: "직교 타일 자동화 시뮬레이션 표준 예시 (PRD · GDD · ASSET)".into(),
                 file_name: Some("orthogonal_factory_preset.md".into()),
                 source_md: md1,
@@ -1641,6 +2864,9 @@ fn seeded_cleanroom_vault(uid: &str) -> UserVault {
                 id: 2,
                 user_id: uid.to_string(),
                 package_id: "game-studio".into(),
+                project_ab: String::new(),
+                template_cd: String::new(),
+                version_label: String::new(),
                 title: "Squad Operation - 하얀감염 통합 검증 명세 (서버 · 기술 · DB · ASSET)".into(),
                 file_name: Some("white_infection_spec.md".into()),
                 source_md: md2,

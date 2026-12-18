@@ -31,7 +31,9 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use store::{compute_doc_counts, AppStore, AuthContext};
+use store::{
+    compute_doc_counts, AppStore, AuthContext, ExecuteRequestInput, SaveRequestDraftInput,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tunnel_seal::check_supabase_key_safety;
 
@@ -276,6 +278,13 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/team/members", get(api_list_team_members).post(api_add_team_member))
         .route("/api/team/members/:email", delete(api_remove_team_member))
         .route("/api/workspace", get(api_workspace))
+        .route("/api/authoring/state", get(api_authoring_state))
+        .route("/api/projects", post(api_create_project))
+        .route("/api/requests/new-note", post(api_new_request_note))
+        .route("/api/requests/draft", post(api_save_request_draft))
+        .route("/api/requests/execute", post(api_execute_request))
+        .route("/api/requests/:code/export", get(api_export_request_sheet))
+        .route("/api/memory/search", get(api_memory_search))
         .route("/api/prd/import", post(api_prd_import))
         .route("/api/docs/:id", delete(api_delete_doc))
         .route("/api/docs/:id/export", get(api_export_doc))
@@ -936,6 +945,9 @@ async fn api_workspace(State(st): State<ServerState>, headers: HeaderMap) -> Res
                     json!({
                         "id": d.id,
                         "package_id": d.package_id,
+                        "project_ab": d.project_ab,
+                        "template_cd": d.template_cd,
+                        "version_label": d.version_label,
                         "title": d.title,
                         "file_name": d.file_name,
                         "updated_at": d.updated_at,
@@ -945,16 +957,214 @@ async fn api_workspace(State(st): State<ServerState>, headers: HeaderMap) -> Res
                     })
                 })
                 .collect::<Vec<_>>();
+            let authoring = st
+                .store
+                .get_authoring_workspace(&auth.workspace_uid)
+                .await
+                .ok();
             Json(json!({
                 "summary": all,
                 "unassigned": none,
                 "docs": enriched_docs,
                 "todos": todos,
-                "jobs": st.store.list_cli_jobs(&auth.workspace_uid).await
+                "jobs": st.store.list_cli_jobs(&auth.workspace_uid).await,
+                "authoring": authoring
             }))
             .into_response()
         }
         Err(msg) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
+}
+
+async fn api_authoring_state(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st.store.get_authoring_workspace(&auth.workspace_uid).await {
+        Ok(ws) => Json(ws).into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateProjectReq {
+    title: String,
+    #[serde(default)]
+    package_id: String,
+}
+
+async fn api_create_project(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateProjectReq>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st
+        .store
+        .create_project(&auth.workspace_uid, &req.title, &req.package_id)
+        .await
+    {
+        Ok((project, request_sheet)) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "project": project,
+                "request_sheet": request_sheet
+            })),
+        )
+            .into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewRequestNoteReq {
+    project_ab: String,
+    #[serde(default)]
+    template_cd: String,
+}
+
+async fn api_new_request_note(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<NewRequestNoteReq>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st
+        .store
+        .add_new_request_note(&auth.workspace_uid, &req.project_ab, &req.template_cd)
+        .await
+    {
+        Ok(sheet) => (StatusCode::CREATED, Json(sheet)).into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_save_request_draft(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<SaveRequestDraftInput>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st.store.save_request_draft(&auth.workspace_uid, req).await {
+        Ok((project, request_sheet)) => Json(json!({
+            "project": project,
+            "request_sheet": request_sheet
+        }))
+        .into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_execute_request(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<ExecuteRequestInput>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st
+        .store
+        .execute_request_sheet(&auth.workspace_uid, req)
+        .await
+    {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_export_request_sheet(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => {
+            st.store
+                .security_vault
+                .record_tier1_probe(
+                    &headers,
+                    "GET",
+                    &format!("/api/requests/{}/export", code),
+                    "비인증 요청서 내려받기 시도",
+                )
+                .await;
+            return r;
+        }
+    };
+    match st
+        .store
+        .open_request_sheet_markdown(&auth.workspace_uid, &code)
+        .await
+    {
+        Ok((sheet, md)) => {
+            let safe = sheet
+                .file_name
+                .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+            (
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        "text/markdown; charset=utf-8".to_string(),
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{}\"", safe),
+                    ),
+                ],
+                md,
+            )
+                .into_response()
+        }
+        Err(msg) => json_err(StatusCode::NOT_FOUND, &msg),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct MemorySearchQuery {
+    q: Option<String>,
+    project_ab: Option<String>,
+    rounds: Option<usize>,
+    budget: Option<usize>,
+}
+
+async fn api_memory_search(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<MemorySearchQuery>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let q = params.q.unwrap_or_default();
+    let rounds = params.rounds.unwrap_or(3).clamp(1, 3);
+    let budget = params.budget.unwrap_or(10_000).clamp(1_500, 30_000);
+    match st
+        .store
+        .search_memory_vault(
+            &auth.workspace_uid,
+            &q,
+            params.project_ab.as_deref(),
+            rounds,
+            budget,
+        )
+        .await
+    {
+        Ok(rep) => Json(rep).into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
     }
 }
 
@@ -1733,7 +1943,7 @@ mod tests {
         .await
         .unwrap();
         let tools_arr = init_res.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools_arr, 11);
+        assert_eq!(tools_arr, 15);
 
         let prop_res = handle_mcp_rpc(
             &store,
@@ -2025,6 +2235,134 @@ mod tests {
         );
 
         srv.abort();
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn authoring_room_00_06_templates_separate_request_sheets_and_3round_memory_search_work() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "forginator_authoring_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(9)
+        ));
+        let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+        let secret = b"forginator-authoring-32byte-seal!".to_vec();
+        let store = AppStore::new_with_policy(None, None, secret, tmp_dir.clone(), false).await;
+
+        let (Some(owner), _) = store
+            .signup("director@forgi.private", "DirectorPass123", "ip-dir")
+            .await
+            .unwrap()
+        else {
+            panic!("owner expected");
+        };
+
+        // 1) 신규 게임 프로젝트 생성 -> AB="02" (기본 01 다음) 및 v.0.0.01 요청서 생성
+        let (proj, note1) = store
+            .create_project(&owner.workspace_uid, "아이언포지", "game-studio")
+            .await
+            .unwrap();
+        assert_eq!(proj.project_ab, "02");
+        assert!(note1.code.ends_with("02000001"));
+        assert!(note1.file_name.contains("요청서-아이언포지_v.0.0.01.md"));
+
+        // 2) Q1 규칙 검증: CD="00"(00_개요) 선택 후 산문 요청서 실행 시 00~06 7종 초안이 한 번에 생성됨
+        let out_v1 = store
+            .execute_request_sheet(
+                &owner.workspace_uid,
+                ExecuteRequestInput {
+                    code: Some(note1.code.clone()),
+                    project_ab: proj.project_ab.clone(),
+                    project_title: Some("아이언포지".into()),
+                    package_id: "game-studio".into(),
+                    template_cd: "00".into(),
+                    prose_md: "정방형 직교 타일 위에서 광산과 제련소를 벨트로 연결하고, 오프라인 세이브는 임시파일 SHA-256 체크섬으로 원자적 교체를 한다. 온라인 대전은 시야 밖 좌표를 패킷에서 제거한다.".into(),
+                    force_direct_replace: false,
+                    brain_profile: BrainProfileReq::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_v1.direct_docs_written, 7);
+        assert_eq!(out_v1.ox_proposals_created, 0);
+        assert_eq!(out_v1.request_sheet.status, "applied");
+
+        // 3) `새 노트 추가` -> 기존 v.0.0.01.md와 합쳐지지 않고 별도 v.0.0.02.md 파일로 분리 생성됨
+        let note2 = store
+            .add_new_request_note(&owner.workspace_uid, &proj.project_ab, "04")
+            .await
+            .unwrap();
+        assert_eq!(note2.serial_nnnn, 2);
+        assert_eq!(note2.version_label, "v.0.0.02");
+        assert_ne!(note1.file_name, note2.file_name);
+
+        let (_, md_file_1) = store
+            .open_request_sheet_markdown(&owner.workspace_uid, &note1.code)
+            .await
+            .unwrap();
+        let (_, md_file_2) = store
+            .open_request_sheet_markdown(&owner.workspace_uid, &note2.code)
+            .await
+            .unwrap();
+        assert!(md_file_1.contains("v.0.0.01"));
+        assert!(md_file_2.contains("v.0.0.02"));
+
+        // 4) Q2 규칙 검증: 이미 생성된 04_GDD에 대해 v.0.0.02 후속 요청서를 실행하면 덮어쓰지 않고 OX 수정안으로 먼저 상정됨
+        let out_v2 = store
+            .execute_request_sheet(
+                &owner.workspace_uid,
+                ExecuteRequestInput {
+                    code: Some(note2.code.clone()),
+                    project_ab: proj.project_ab.clone(),
+                    project_title: Some("아이언포지".into()),
+                    package_id: "game-studio".into(),
+                    template_cd: "04".into(),
+                    prose_md: "보스 페이즈 전환은 HP 65%와 30% 두 구간으로 바꾸고 전조 시간을 1.5초로 고정해 줘.".into(),
+                    force_direct_replace: false,
+                    brain_profile: BrainProfileReq::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_v2.ox_proposals_created, 1);
+        assert_eq!(out_v2.request_sheet.status, "ox_pending");
+
+        // 5) 1~3차 기억검색(MCP `memory_search_requests`) 검증: 자연어 질문으로 요청서 + 연결된 00~06 기획서 구역 동시 복원
+        let mcp_search = handle_mcp_rpc(
+            &store,
+            &owner.workspace_uid,
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(77)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "memory_search_requests",
+                    "arguments": {
+                        "query": "시야 밖 좌표를 패킷에서 제거하기로 한 요청서가 뭐였지?",
+                        "project_ab": proj.project_ab,
+                        "rounds": 3
+                    }
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let search_txt = mcp_search.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let search_json: Value = serde_json::from_str(&search_txt).unwrap();
+        assert!(!search_json["hits"].as_array().unwrap().is_empty());
+        assert_eq!(
+            search_json["hits"][0]["code"].as_str().unwrap(),
+            note1.code.as_str()
+        );
+        assert!(
+            !search_json["hits"][0]["linked_specs"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 }

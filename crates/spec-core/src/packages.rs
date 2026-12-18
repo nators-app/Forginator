@@ -1,5 +1,8 @@
+use crate::memory_find::encode_base36_pair;
 use crate::ontology::{standard_game_ontology_graph, OntologyEntityRule};
-use crate::templates::{all_templates, orthogonal_tile_presets, AssetPreset, SpecTemplate, TemplateField};
+use crate::templates::{
+    all_templates, orthogonal_tile_presets, AssetPreset, SpecTemplate, TemplateField,
+};
 use serde::{Deserialize, Serialize};
 
 /// 게임 기획뿐만 아니라 웹·앱 서비스, 일반 사업·프로젝트, 사용자 정의 포맷(.json)까지
@@ -42,6 +45,88 @@ pub fn find_builtin_package(package_id: &str) -> Option<SpecPackage> {
     builtin_packages().into_iter().find(|p| p.id == package_id)
 }
 
+/// 모든 패키지에 00_개요 양식(CD = "00")과 36진수 2자리 서식 코드(CD = "01".."ZZ")가 보장되도록 정규화합니다.
+pub fn normalize_package_template_codes(mut pkg: SpecPackage) -> SpecPackage {
+    let has_zero = pkg
+        .templates
+        .iter()
+        .any(|t| t.code.trim() == "00" || t.name.trim().starts_with("00_"));
+    if !has_zero {
+        pkg.templates.insert(
+            0,
+            generic_overview_template(&pkg.id, &pkg.category_label, &pkg.name),
+        );
+    }
+
+    let mut next_idx: u32 = 0;
+    for tpl in &mut pkg.templates {
+        let existing = tpl.code.trim().to_ascii_uppercase();
+        let valid_pair = existing.len() == 2
+            && existing
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+        if valid_pair {
+            tpl.code = existing;
+        } else {
+            tpl.code = encode_base36_pair(next_idx);
+        }
+        if tpl.file_prefix.trim().is_empty() {
+            let clean_name = tpl
+                .name
+                .trim()
+                .trim_end_matches("(초안)")
+                .split('<')
+                .next()
+                .unwrap_or(tpl.name.trim())
+                .trim()
+                .trim_end_matches('_')
+                .replace(". ", "_");
+            if clean_name.starts_with(&format!("{}_", tpl.code)) {
+                tpl.file_prefix = clean_name;
+            } else {
+                tpl.file_prefix = format!("{}_{}", tpl.code, clean_name);
+            }
+        }
+        next_idx = next_idx.saturating_add(1);
+    }
+    pkg
+}
+
+fn generic_overview_template(pkg_id: &str, category_label: &str, pkg_name: &str) -> SpecTemplate {
+    SpecTemplate {
+        id: format!("{}-overview-note", pkg_id),
+        code: "00".into(),
+        file_prefix: "00_기획 개요 및 요청노트".into(),
+        name: "00_기획 개요 및 요청노트(초안)".into(),
+        role: format!("{} 총괄 · 버전 관리 허브", category_label),
+        summary: format!(
+            "{} 하위 문서들의 최신 버전표와 책임 경계를 관리하고, 산문 요청서로 하위 문서 일괄 초안 생성·갱신을 지시합니다.",
+            pkg_name
+        ),
+        target_tokens: "2,500 ~ 5,000 토큰".into(),
+        fields: vec![
+            TemplateField {
+                key: "version_matrix".into(),
+                heading: "하위 문서 버전 현황 및 최신 반영 요약".into(),
+                prompt_hint: "하위 기획서(01~0N)의 현재 버전과 반영된 요청서 코드를 한 표로 관리합니다.".into(),
+                autocomplete: vec![
+                    "- [ ] OV-01 [P0] 하위 문서들의 버전 번호와 변경 요약을 요청서 실행 시 자동으로 동기화한다".into(),
+                ],
+                example: "| 코드 | 문서명 | 현재 버전 | 상태 | 최근 반영 요청서 |\n|---|---|---|---|---|\n| 01 | 핵심 기획서 | v.0.0.01 | 초안 | 0-01000001 |".into(),
+            },
+            TemplateField {
+                key: "request_summary".into(),
+                heading: "기획 의도 원문 및 다음 회차 보완 지시".into(),
+                prompt_hint: "형식 없이 작성한 산문 기획 의도와 다음 버전에서 집중 보완할 쟁점을 적습니다.".into(),
+                autocomplete: vec![
+                    "- [ ] OV-02 [P1] 다음 버전(v.0.0.02)에서 확정할 미결 의사결정 항목을 명시한다".into(),
+                ],
+                example: "- 핵심 기획 의도: 외출 중 모바일에서도 산문 요청만으로 문서 묶음을 갱신하고 OX로 승인 반영한다.".into(),
+            },
+        ],
+    }
+}
+
 pub fn validate_custom_package(mut pkg: SpecPackage) -> Result<SpecPackage, String> {
     pkg.id = pkg.id.trim().to_lowercase();
     if pkg.id.is_empty()
@@ -51,7 +136,9 @@ pub fn validate_custom_package(mut pkg: SpecPackage) -> Result<SpecPackage, Stri
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
     {
-        return Err("패키지 id는 영문 소문자, 숫자, 하이픈(-)만 사용할 수 있습니다 (최대 48자)".into());
+        return Err(
+            "패키지 id는 영문 소문자, 숫자, 하이픈(-)만 사용할 수 있습니다 (최대 48자)".into(),
+        );
     }
     if pkg.name.trim().is_empty() {
         return Err("패키지 이름(name)이 비어 있습니다".into());
@@ -68,7 +155,7 @@ pub fn validate_custom_package(mut pkg: SpecPackage) -> Result<SpecPackage, Stri
     if pkg.hard_rules.is_empty() {
         pkg.hard_rules = default_hard_rules();
     }
-    Ok(pkg)
+    Ok(normalize_package_template_codes(pkg))
 }
 
 pub fn sample_custom_package_json() -> String {
@@ -76,11 +163,13 @@ pub fn sample_custom_package_json() -> String {
         id: "content-series-pack".into(),
         name: "콘텐츠 · 영상 시리즈 기획 패키지".into(),
         category_label: "사용자 패키지 예시".into(),
-        summary: "회차 구성안, 대본·컷 연출표, 저작권·출시 점검표를 한 묶음으로 관리하는 예시 포맷입니다".into(),
+        summary: "00_개요와 회차 구성안, 대본·컷 연출표, 저작권·출시 점검표를 한 묶음으로 관리하는 예시 포맷입니다".into(),
         has_asset_builder: false,
         templates: vec![SpecTemplate {
             id: "episode-plan".into(),
-            name: "01. 시리즈 기획 · 회차 구성안".into(),
+            code: "01".into(),
+            file_prefix: "01_시리즈기획".into(),
+            name: "01_시리즈기획_<제목>_v.0.0.01(초안)".into(),
             role: "총괄 기획 · 연출".into(),
             summary: "타깃 시청자, 러닝타임, 컷 분할과 핵심 전달 메시지를 고정합니다".into(),
             target_tokens: "3,000 ~ 6,000 토큰".into(),
@@ -104,15 +193,15 @@ pub fn sample_custom_package_json() -> String {
         hard_rules: default_hard_rules(),
         asset_presets: Vec::new(),
     };
-    serde_json::to_string_pretty(&sample).unwrap_or_default()
+    serde_json::to_string_pretty(&normalize_package_template_codes(sample)).unwrap_or_default()
 }
 
 pub fn game_studio_package() -> SpecPackage {
     SpecPackage {
         id: "game-studio".into(),
-        name: "게임 기획 패키지 (PRD · GDD · DB · 에셋 · 서버)".into(),
+        name: "게임 기획 패키지 (00_개요 · 01_개발 · 02_서버 · 03_역할 · 04_GDD · 05_ASSET · 06_DB)".into(),
         category_label: "게임 개발".into(),
-        summary: "게임 PD 기획서, 전투·시스템 수식, 10종 마스터 CSV 표, 타일 에셋 프롬프트, 권위 서버 명세를 묶어 검증합니다".into(),
+        summary: "00_개발자노트 허브를 중심으로 개발PRD, 서버PRD(TC/SV), 역할PRD, GDD(만분율·적 AI 17종), ASSET, DB(10종 CSV·로그) 7종을 통합 관리합니다".into(),
         has_asset_builder: true,
         templates: all_templates(),
         ontology_graph: standard_game_ontology_graph(),
@@ -122,16 +211,18 @@ pub fn game_studio_package() -> SpecPackage {
 }
 
 pub fn web_service_package() -> SpecPackage {
-    SpecPackage {
+    normalize_package_template_codes(SpecPackage {
         id: "web-service".into(),
-        name: "웹 · 앱 서비스 패키지 (서비스 PRD · 화면 UX · API/DB · 보안)".into(),
+        name: "웹 · 앱 서비스 패키지 (00_개요 · 01_서비스PRD · 02_화면UX · 03_API/DB · 04_보안)".into(),
         category_label: "웹 · 앱 서비스".into(),
         summary: "웹과 모바일 앱의 사용자 흐름, 반응형 화면 규칙, API 입출력 계약, 인증·배포 격리 기준을 함께 관리합니다".into(),
         has_asset_builder: false,
         templates: vec![
             SpecTemplate {
                 id: "svc-master-prd".into(),
-                name: "01. 서비스 PRD · 핵심 사용자 흐름".into(),
+                code: "01".into(),
+                file_prefix: "01_서비스PRD".into(),
+                name: "01_서비스PRD_<서비스명>_v.0.0.01(초안)".into(),
                 role: "프로덕트 매니저 · 서비스 기획".into(),
                 summary: "해결하려는 사용자 불편, 핵심 과업 흐름, 이번 배포 포함·제외 범위(Must / Won't)를 정합니다".into(),
                 target_tokens: "4,000 ~ 7,000 토큰".into(),
@@ -160,7 +251,9 @@ pub fn web_service_package() -> SpecPackage {
             },
             SpecTemplate {
                 id: "svc-mobile-ux".into(),
-                name: "02. 화면 설계 · 모바일 반응형 UX 명세".into(),
+                code: "02".into(),
+                file_prefix: "02_화면UX".into(),
+                name: "02_화면UX_<서비스명>_v.0.0.01(초안)".into(),
                 role: "UI/UX 디자이너 · 프론트엔드".into(),
                 summary: "360~390px 좁은 폰 화면과 1440px 데스크톱 양쪽의 네비게이션, 터치 크기, 상태 표시를 정의합니다".into(),
                 target_tokens: "3,500 ~ 6,500 토큰".into(),
@@ -178,7 +271,9 @@ pub fn web_service_package() -> SpecPackage {
             },
             SpecTemplate {
                 id: "svc-api-data".into(),
-                name: "03. API 입출력 계약 · 데이터 저장소 명세".into(),
+                code: "03".into(),
+                file_prefix: "03_API_DB".into(),
+                name: "03_API_DB_<서비스명>_v.0.0.01(초안)".into(),
                 role: "백엔드 엔지니어".into(),
                 summary: "엔드포인트별 메서드, 요청·응답 JSON 필드, 오류 상태 코드(400/401/403/404), 원자적 저장 규칙을 적습니다".into(),
                 target_tokens: "4,000 ~ 8,000 토큰".into(),
@@ -195,7 +290,9 @@ pub fn web_service_package() -> SpecPackage {
             },
             SpecTemplate {
                 id: "svc-sec-deploy".into(),
-                name: "04. 보안 격리 · 환경변수 · 배포 점검표".into(),
+                code: "04".into(),
+                file_prefix: "04_보안배포".into(),
+                name: "04_보안배포_<서비스명>_v.0.0.01(초안)".into(),
                 role: "인프라 · 보안 담당".into(),
                 summary: "서버 비밀키 격리 경로, 외부 파일 스캐닝 차단, 헬스체크 및 롤백 절차를 정리합니다".into(),
                 target_tokens: "3,500 ~ 6,000 토큰".into(),
@@ -204,7 +301,7 @@ pub fn web_service_package() -> SpecPackage {
                     heading: "비밀키 외부 격리 및 경로 다운로드 차단".into(),
                     prompt_hint: "`.gitignore`와 서버 외부 환경파일 권한(`chmod 600`), 웹 경로 화이트리스트 정책을 명시합니다".into(),
                     autocomplete: vec![
-                        "- [ ] SEC-01 [P0] API 키는 Git 저장소에 올리지 않고 서버 외부 경로(`/etc/forginator/brain.env`, `chmod 600`)에서만 주입한다".into(),
+                        "- [ ] SEC-01 [P0] API 키는 Git 저장소에 올리지 않고 원격 격리 금고 또는 외부 환경파일(`chmod 600`)에서만 주입한다".into(),
                         "- [ ] SEC-02 [P0] `/.env`, `/.git`, `/data`, `*.exe`, `*.toml` 등 서버 파일 탐색 요청은 미들웨어에서 즉시 403으로 차단한다".into(),
                         "- [ ] SEC-03 [P0] 운영 도메인 기동 시 최초 오너 계정 등록 후 외부 임의 회원가입을 자동 잠금한다".into(),
                     ],
@@ -237,20 +334,22 @@ pub fn web_service_package() -> SpecPackage {
         ],
         hard_rules: default_hard_rules(),
         asset_presets: Vec::new(),
-    }
+    })
 }
 
 pub fn general_project_package() -> SpecPackage {
-    SpecPackage {
+    normalize_package_template_codes(SpecPackage {
         id: "general-project".into(),
-        name: "일반 사업 · 프로젝트 패키지 (기획 개요 · 실행 계획 · 일정/예산 · 검수표)".into(),
+        name: "일반 사업 · 프로젝트 패키지 (00_개요 · 01_목표지표 · 02_실행계획 · 03_일정예산 · 04_검수표)".into(),
         category_label: "일반 기획 · 사업".into(),
         summary: "게임이나 소프트웨어가 아닌 일반 신규 사업, 연구 과제, 운영 프로젝트 기획서를 수치와 일정 중심으로 검증합니다".into(),
         has_asset_builder: false,
         templates: vec![
             SpecTemplate {
                 id: "gen-overview".into(),
-                name: "01. 기획 개요 · 배경 및 목표 지표".into(),
+                code: "01".into(),
+                file_prefix: "01_목표지표".into(),
+                name: "01_목표지표_<과제명>_v.0.0.01(초안)".into(),
                 role: "기획 총괄 · PM".into(),
                 summary: "추진 배경, 대상 고객/수요처, 정량 목표(KPI)와 범위 경계를 한눈에 정리합니다".into(),
                 target_tokens: "3,500 ~ 6,500 토큰".into(),
@@ -267,7 +366,9 @@ pub fn general_project_package() -> SpecPackage {
             },
             SpecTemplate {
                 id: "gen-execution".into(),
-                name: "02. 세부 실행 계획 · 단계별 산출물".into(),
+                code: "02".into(),
+                file_prefix: "02_실행계획".into(),
+                name: "02_실행계획_<과제명>_v.0.0.01(초안)".into(),
                 role: "실무 리드 · 파트장".into(),
                 summary: "주차·월별 과업 단위(WBS), 담당 역할, 각 단계 완료를 증명하는 실제 산출물을 지정합니다".into(),
                 target_tokens: "4,000 ~ 8,000 토큰".into(),
@@ -279,12 +380,14 @@ pub fn general_project_package() -> SpecPackage {
                         "- [ ] EX-01 [P0] 모든 세부 과업에는 단일 책임 역할과 완료 증빙 산출물 파일/양식 이름을 적는다".into(),
                         "- [ ] EX-02 [P1] 선행 과업이 지연될 때 대체할 축소 운영안(Plan B)을 함께 명시한다".into(),
                     ],
-                    example: "| 단계 | 기간 | 핵심 과업 | 완료 산출물 |\n|---|---|---|---|---|---|\n| 1단계 | 1~2주차 | 기준 양식 확정 및 파일럿 적용 | 표준 양식 4종, 시범 운영 결과표 |\n| 2단계 | 3~4주차 | 피드백 반영 및 정식 전환 | 운영 매뉴얼, 월간 점검 체크리스트 |".into(),
+                    example: "| 단계 | 기간 | 핵심 과업 | 완료 산출물 |\n|---|---|---|---|\n| 1단계 | 1~2주차 | 기준 양식 확정 및 파일럿 적용 | 표준 양식 4종, 시범 운영 결과표 |\n| 2단계 | 3~4주차 | 피드백 반영 및 정식 전환 | 운영 매뉴얼, 월간 점검 체크리스트 |".into(),
                 }],
             },
             SpecTemplate {
                 id: "gen-budget-risk".into(),
-                name: "03. 일정 · 예산 · 위험 관리표".into(),
+                code: "03".into(),
+                file_prefix: "03_일정예산".into(),
+                name: "03_일정예산_<과제명>_v.0.0.01(초안)".into(),
                 role: "운영 · 재무 관리".into(),
                 summary: "항목별 소요 예산 산출 근거, 일정 병목 구간, 법규·계약·운영 위험 대응책을 맞춥니다".into(),
                 target_tokens: "3,500 ~ 7,000 토큰".into(),
@@ -301,7 +404,9 @@ pub fn general_project_package() -> SpecPackage {
             },
             SpecTemplate {
                 id: "gen-review-gate".into(),
-                name: "04. 최종 제출 · 결재 검수표".into(),
+                code: "04".into(),
+                file_prefix: "04_결재검수표".into(),
+                name: "04_결재검수표_<과제명>_v.0.0.01(초안)".into(),
                 role: "최종 승인권자".into(),
                 summary: "제출 또는 시행 직전 수치 불일치, 필수 첨부 누락, 개인정보·보안 위반 여부를 최종 점검합니다".into(),
                 target_tokens: "3,000 ~ 5,500 토큰".into(),
@@ -336,5 +441,5 @@ pub fn general_project_package() -> SpecPackage {
         ],
         hard_rules: default_hard_rules(),
         asset_presets: Vec::new(),
-    }
+    })
 }

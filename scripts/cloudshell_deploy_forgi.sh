@@ -69,9 +69,11 @@ fi
 echo "[3/6] 최신 GitHub main 소스 확인 및 순정 Rust(WASM + 서버) 릴리스 바이너리 준비 중..."
 SRC_DIR="/tmp/forginator-src"
 BIN_PATH="$CARGO_TARGET_DIR/release/forginator"
+STAMP_FILE="$CARGO_TARGET_DIR/.built_commit"
+REMOTE_SHA="$(git ls-remote "$REPO_URL" refs/heads/main 2>/dev/null | awk '{print $1}' || true)"
+BUILT_SHA="$(cat "$STAMP_FILE" 2>/dev/null || true)"
 
-# 직전에 이미 빌드된 최신 바이너리가 /tmp 에 있으면 재컴파일을 건너뛰어 5초 만에 배포합니다.
-if [[ ! -f "$BIN_PATH" || "${FORCE_REBUILD:-0}" == "1" ]]; then
+if [[ ! -f "$BIN_PATH" || "${FORCE_REBUILD:-0}" == "1" || ( -n "$REMOTE_SHA" && "$REMOTE_SHA" != "$BUILT_SHA" ) ]]; then
   rm -rf "$SRC_DIR"
   git clone --depth 1 "$REPO_URL" "$SRC_DIR"
   mkdir -p "$CARGO_TARGET_DIR"
@@ -80,8 +82,9 @@ if [[ ! -f "$BIN_PATH" || "${FORCE_REBUILD:-0}" == "1" ]]; then
 
   cargo build --release -p spec-wasm --target wasm32-unknown-unknown
   cargo build --release -p spec-server
+  git rev-parse HEAD > "$STAMP_FILE"
 else
-  echo " -> 방금 조립된 최신 바이너리를 재사용합니다: $BIN_PATH"
+  echo " -> 최신 커밋(${BUILT_SHA:0:7}) 바이너리를 재사용합니다: $BIN_PATH"
 fi
 if [[ ! -f "$BIN_PATH" ]]; then
   echo "오류: 빌드된 forginator 바이너리를 찾을 수 없습니다."

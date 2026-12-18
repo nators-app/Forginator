@@ -131,7 +131,7 @@ pub fn render_index_html() -> &'static str {
         <details class="pkg-drawer">
           <summary>새 기획 패키지 포맷(.json) 추가 · 다른 분야 양식 확장</summary>
           <div class="pkg-drawer-body">
-            <p class="hint">게임 외에 영상·출판·공모전·하드웨어 등 원하는 분야의 양식과 검토 기준표를 JSON 패키지로 만들어 등록하면 즉시 전환됩니다.</p>
+            <p class="hint">게임 외에 영상·출판·공모전·하드웨어 등 원하는 분야의 양식과 검토 기준표를 JSON 패키지로 만들어 등록하면 00_개요와 36진수 서식 코드(CD)가 자동 부여되어 전환됩니다.</p>
             <textarea id="custom-pkg-json" class="mono" rows="6" aria-label="기획 패키지 JSON 정의" placeholder="SpecPackage JSON 포맷 입력"></textarea>
             <div class="row-actions">
               <button type="button" id="load-sample-pkg-btn">예시 패키지 포맷 채우기</button>
@@ -144,6 +144,63 @@ pub fn render_index_html() -> &'static str {
           </div>
         </details>
 
+        <!-- 빨간 네모: 기획서 작성방 (36진수 코드 요청서 분리 보관 + 5줄 단위 자동 확장 대화창 + 1~3차 기억검색) -->
+        <div id="authoring-room" class="authoring-room" aria-label="기획서 작성방 및 산문 요청서">
+          <div class="authoring-room-head">
+            <div>
+              <div class="authoring-title-row">
+                <h3>기획서 작성방</h3>
+                <span id="req-code-pill" class="mono code-pill">0-01000001</span>
+                <span id="req-status-tag" class="tag">초안 작성 중</span>
+              </div>
+              <p id="req-file-preview" class="hint mono authoring-file-hint">0-01000001_261219_요청서-신규_기획_프로젝트_v.0.0.01.md</p>
+            </div>
+            <div class="authoring-project-bar">
+              <select id="project-select" aria-label="프로젝트 선택 (36진수 AB 코드)"></select>
+              <input id="project-title-input" type="text" maxlength="40" aria-label="게임 또는 프로젝트 제목" placeholder="게임·프로젝트 제목 (예: 아이언포지)">
+              <button type="button" id="new-project-btn">+ 새 프로젝트</button>
+            </div>
+          </div>
+
+          <div class="authoring-note-bar">
+            <select id="request-note-select" aria-label="버전별 독립 요청서(.md) 선택"></select>
+            <button type="button" id="new-request-note-btn">새 노트 추가</button>
+            <a id="export-request-link" href="#" download class="btn-link-outline">요청서 .md 받기</a>
+          </div>
+
+          <div class="field">
+            <div class="prose-label-row">
+              <label for="request-prose-input">작성자 산문 요청서 (기획 의도, 만들고 싶은 게임·서비스 개념, 변경 지시를 형식 없이 입력)</label>
+              <span id="request-rows-meta" class="mono prose-rows-meta">대화창 5줄 (꽉 차면 +5칸 자동 확장)</span>
+            </div>
+            <textarea id="request-prose-input" class="prose-dialog-textarea" rows="5" placeholder="형식 없이 편하게 적어 주세요. 예: 정방형 직교 타일 위에서 광산·제련소·기계공방을 벨트로 연결해 병목을 푸는 건설 시뮬레이션. 오프라인 세이브는 임시파일 SHA-256 체크섬으로 원자적 교체를 하고, 온라인 모드는 시야 밖 좌표를 패킷에서 제거한다. (00_개요 선택 시 00~06 7종 일괄 초안 생성, 개별 문서 선택 시 해당 문서 집중 작성 + 00 버전표 자동 갱신)"></textarea>
+          </div>
+
+          <div class="authoring-actions">
+            <button type="button" id="execute-request-btn" class="btn-primary">AI 초안 생성 · 반영</button>
+            <button type="button" id="temp-save-request-btn">임시저장</button>
+            <button type="button" id="direct-replace-request-btn" class="btn-quiet" hidden>OX 없이 본문 즉시 교체</button>
+            <span id="request-scope-hint" class="hint authoring-scope-hint">00_개요 선택 시 00~06 일괄 초안 생성</span>
+          </div>
+
+          <div id="request-linked-strip" class="linked-strip" hidden></div>
+
+          <details id="memory-search-drawer" class="memory-search-drawer">
+            <summary>1~3차 요청서 기억보관소 검색 (대화 기록 소실 시 요청서 + 연결된 00~06 기획서 구역 복원)</summary>
+            <div class="memory-search-body">
+              <form id="memory-search-form" class="memory-search-form">
+                <input id="memory-query-input" type="text" placeholder="자연어 질문 그대로 입력 (예: 데이터 지문으로 변조 클라이언트 막기로 한 거 어디에 정했지?)">
+                <label class="memory-scope-check">
+                  <input id="memory-project-only" type="checkbox" checked>
+                  <span>현재 프로젝트만</span>
+                </label>
+                <button type="submit" id="run-memory-search-btn" class="btn-primary">1~3차 기억 검색</button>
+              </form>
+              <div id="memory-search-results" class="memory-results"></div>
+            </div>
+          </details>
+        </div>
+
         <div class="gauge-box">
           <div class="gauge-top">
             <span>문서 분량 · <span id="gauge-band">초안 단계 (4,000토큰 미만)</span></span>
@@ -153,26 +210,47 @@ pub fn render_index_html() -> &'static str {
         </div>
 
         <div class="split-editor">
-          <div>
-            <div id="tpl-fields"></div>
+          <div class="author-left-col">
+            <div class="suite-box">
+              <div class="suite-box-head">
+                <strong>현재 프로젝트 문서 묶음 (00~06)</strong>
+                <span id="suite-project-badge" class="mono hint">AB=01</span>
+              </div>
+              <div id="project-suite-cards" class="suite-grid"></div>
+            </div>
 
-            <div id="asset-builder-box" class="asset-banner">
-              <div>
-                <strong class="banner-title">타일 에셋 프롬프트 조합기</strong>
-                <p id="asset-rule-note" class="hint banner-hint">카메라 각도, 5가지 재질, 투명 배경 조건을 고정해 프롬프트를 만듭니다</p>
-                <select id="asset-preset-select" aria-label="에셋 시트 예시 선택" class="full-select"></select>
-                <textarea id="asset-prompt-box" class="mono full-textarea" rows="4" aria-label="조합된 영문 에셋 프롬프트"></textarea>
-                <div class="row-actions" style="margin-top:8px;">
-                  <button type="button" id="insert-asset-btn">본문에 프롬프트 넣기</button>
+            <details id="guide-fields-drawer" class="guide-drawer" open>
+              <summary>구역별 필수 체크 가이드 · 예시 문구</summary>
+              <div class="guide-drawer-body">
+                <div id="tpl-fields"></div>
+
+                <div id="asset-builder-box" class="asset-banner">
+                  <div>
+                    <strong class="banner-title">타일 에셋 프롬프트 조합기</strong>
+                    <p id="asset-rule-note" class="hint banner-hint">카메라 각도, 5가지 재질, 투명 배경 조건을 고정해 프롬프트를 만듭니다</p>
+                    <select id="asset-preset-select" aria-label="에셋 시트 예시 선택" class="full-select"></select>
+                    <textarea id="asset-prompt-box" class="mono full-textarea" rows="4" aria-label="조합된 영문 에셋 프롬프트"></textarea>
+                    <div class="row-actions" style="margin-top:8px;">
+                      <button type="button" id="insert-asset-btn">본문에 프롬프트 넣기</button>
+                    </div>
+                  </div>
+                  <img src="/assets/forge-hero.jpg" alt="직교 타일 도면 레퍼런스">
                 </div>
               </div>
-              <img src="/assets/forge-hero.jpg" alt="직교 타일 도면 레퍼런스">
-            </div>
+            </details>
           </div>
 
           <div class="field editor-col">
-            <label for="draft-md">기획서 마크다운 원문 (<code># 제목</code>, <code>## 구역</code>, <code>- [ ] 코드 [P0] 내용</code> 자동 분류)</label>
+            <!-- 파란 네모: 마크다운 원문 <-> 구문보기 문서 스위치 -->
+            <div class="editor-head-bar">
+              <label for="draft-md">기획서 본문 (<code># 제목</code>, <code>## 구역</code>, <code>- [ ] 코드 [P0]</code>)</label>
+              <div class="view-mode-switch" role="tablist" aria-label="마크다운 원문 및 구문보기 전환">
+                <button type="button" id="mode-raw-btn" class="mode-switch-btn" role="tab" aria-selected="true">마크다운 원문</button>
+                <button type="button" id="mode-render-btn" class="mode-switch-btn" role="tab" aria-selected="false">구문보기 문서</button>
+              </div>
+            </div>
             <textarea id="draft-md" class="mono editor-textarea" rows="22"></textarea>
+            <article id="doc-rendered-view" class="doc-rendered-view" aria-label="구문보기 문서 화면" hidden></article>
           </div>
         </div>
       </section>
@@ -191,6 +269,7 @@ pub fn render_index_html() -> &'static str {
 
         <div class="subtabs" role="tablist">
           <button type="button" class="subtab-btn" data-subtab="items" aria-selected="true">검토 · 미결 체크리스트</button>
+          <button type="button" class="subtab-btn" data-subtab="rendered" aria-selected="false">구문보기 문서</button>
           <button type="button" class="subtab-btn" data-subtab="source" aria-selected="false">원본 마크다운 보기</button>
         </div>
 
@@ -211,6 +290,10 @@ pub fn render_index_html() -> &'static str {
           </div>
 
           <ul id="items-list" class="item-list"></ul>
+        </div>
+
+        <div id="subtab-rendered" hidden>
+          <article id="docs-rendered-box" class="doc-rendered-view"></article>
         </div>
 
         <div id="subtab-source" hidden>
@@ -276,7 +359,7 @@ pub fn render_index_html() -> &'static str {
         <div class="mcp-block">
           <div class="mcp-block-head">
             <h3>기획서 통합 MCP 엔진</h3>
-            <p class="hint">문서 읽기, 양식 조회, 수치 충돌 검사, OX 수정안 등록 등 11종 내부 도구를 기획 패키지 단위로 묶어 한 번에 구동합니다.</p>
+            <p class="hint">문서 읽기, 00~06 양식 조회, 수치 충돌 검사, OX 결재 등록, 1~3차 요청서 기억검색 등 15종 내부 도구를 기획 패키지 단위로 묶어 한 번에 구동합니다.</p>
           </div>
           <div id="mcp-engine-list" class="engine-list"></div>
         </div>

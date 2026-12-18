@@ -79,6 +79,10 @@
     },
     docs: [],
     todos: [],
+    authoring: { projects: [], request_sheets: [] },
+    activeProjectAb: '01',
+    activeRequestCode: null,
+    editorViewMode: 'raw',
     activeDocId: null,
     activeNav: 'author',
     activeSubtab: 'items',
@@ -222,13 +226,13 @@
 
     const sel = $('#tpl-select');
     sel.innerHTML = state.templates.map((t) =>
-      `<option value="${esc(t.id)}">${esc(t.name.replace(/^\d+\.\s*/, ''))} (${esc(t.target_tokens)})</option>`
+      `<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.target_tokens)})</option>`
     ).join('');
     sel.onchange = () => {
       $('#draft-md').value = '';
-      selectTemplate(sel.value);
+      selectTemplate(sel.value, true);
     };
-    if (state.templates.length) selectTemplate(state.templates[0].id);
+    if (state.templates.length) selectTemplate(state.templates[0].id, true);
 
     const assetBox = $('#asset-builder-box');
     if (pkg.has_asset_builder && state.assetPresets.length) {
@@ -251,10 +255,26 @@
     $('#asset-prompt-box').value = p.prompt_en;
   }
 
-  function selectTemplate(tid) {
+  function currentActiveProject() {
+    const projs = state.authoring?.projects || [];
+    return projs.find((p) => p.project_ab === state.activeProjectAb) || projs[0] || null;
+  }
+
+  function currentActiveRequestSheet() {
+    const sheets = (state.authoring?.request_sheets || []).filter(
+      (s) => s.project_ab === state.activeProjectAb
+    );
+    if (!sheets.length) return null;
+    return sheets.find((s) => s.code === state.activeRequestCode) || sheets[0];
+  }
+
+  function selectTemplate(tid, loadSavedIfPresent = false) {
     const t = state.templates.find((x) => x.id === tid);
     if (!t) return;
     state.selectedTemplate = t;
+    const sel = $('#tpl-select');
+    if (sel && sel.value !== t.id) sel.value = t.id;
+
     const pkg = state.packages.find((p) => p.id === state.selectedPackageId);
     const pkgTag = pkg ? `[${pkg.category_label}] ` : '';
     $('#tpl-summary').textContent = `${pkgTag}${t.role} · ${t.summary}`;
@@ -265,9 +285,10 @@
         <h3>${esc(f.heading)}</h3>
         <p class="hint">${esc(f.prompt_hint)}</p>
         <div class="chip-list">
-          ${f.autocomplete.map((ac, k) =>
-            `<button type="button" class="chip-btn" data-ac="${idx}:${k}">+ ${esc(ac.slice(0, 52))}${ac.length > 52 ? '...' : ''}</button>`
-          ).join('')}
+          ${f.autocomplete.map((ac, k) => {
+            const cleanAc = ac.replace(/^[-*]\s+\[[ xX]\]\s*/, '');
+            return `<button type="button" class="chip-btn" data-ac="${idx}:${k}">+ ${esc(cleanAc.slice(0, 52))}${cleanAc.length > 52 ? '...' : ''}</button>`;
+          }).join('')}
           <button type="button" class="btn-quiet" data-ex="${idx}">예시보기</button>
         </div>
         <div id="ex-box-${idx}" class="example-drawer" hidden>${esc(f.example)}</div>
@@ -296,12 +317,204 @@
       };
     });
 
-    if (!$('#draft-md').value.trim()) {
-      const skeleton = `# ${t.name.replace(/^\d+\.\s*/, '')} 초안\n\n` +
+    const proj = currentActiveProject();
+    const savedDoc = proj
+      ? state.docs.find((d) => d.project_ab === proj.project_ab && d.template_cd === t.code)
+      : null;
+
+    if (loadSavedIfPresent && savedDoc) {
+      $('#draft-md').value = savedDoc.clean_md || '';
+      state.activeDocId = savedDoc.id;
+      renderSidebarAndMobileDocs();
+    } else if (!$('#draft-md').value.trim()) {
+      const pTitle = ($('#project-title-input')?.value || proj?.title || '신규프로젝트').trim();
+      const ver = currentActiveRequestSheet()?.version_label || 'v.0.0.01';
+      const prefix = t.file_prefix || t.name.replace(/\(초안\)$/, '');
+      const skeleton = `# ${prefix}_${pTitle}_${ver}(초안)\n\n` +
         t.fields.map((f) => `## ${f.heading}\n${f.autocomplete[0] || '- [ ] 요구사항을 입력합니다'}\n`).join('\n');
       $('#draft-md').value = skeleton;
     }
+
+    renderProjectSuiteCards();
+    syncAuthoringScopeHint();
     updateLiveGauge();
+  }
+
+  // ── Safe Structured Markdown Renderer (구문보기 문서 전환) ──────────
+  function formatInlineMarkdown(raw) {
+    let html = esc(raw);
+    html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    html = html.replace(/\[(P0|P1|P2)\]/g, '<span class="tag mono">$1</span>');
+    html = html.replace(/\[(미결|NEEDS INPUT[^\]]*)\]/g, '<span class="tag pending">$1</span>');
+    return html;
+  }
+
+  function renderStructuredMarkdown(md) {
+    const src = String(md || '').replace(/\r\n/g, '\n').trim();
+    if (!src) {
+      return '<p class="hint">표시할 기획서 마크다운 내용이 아직 없습니다.</p>';
+    }
+    const lines = src.split('\n');
+    const out = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const rawLine = lines[i];
+      const trimmed = rawLine.trim();
+
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+
+      // Fenced code block
+      if (trimmed.startsWith('```')) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          codeLines.push(esc(lines[i]));
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        out.push(`<pre><code>${codeLines.join('\n')}</code></pre>`);
+        continue;
+      }
+
+      // Headings
+      const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (hMatch) {
+        const lvl = hMatch[1].length;
+        const tag = `h${Math.min(4, lvl)}`;
+        out.push(`<${tag}>${formatInlineMarkdown(hMatch[2])}</${tag}>`);
+        i += 1;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+        out.push('<hr>');
+        i += 1;
+        continue;
+      }
+
+      // Markdown Pipe Table
+      if (trimmed.startsWith('|') && i + 1 < lines.length && /^\|\s*[-:]+/.test(lines[i + 1].trim())) {
+        const parseCells = (row) =>
+          row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+        const headers = parseCells(trimmed);
+        i += 2; // skip header + separator
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().startsWith('|')) {
+          bodyRows.push(parseCells(lines[i]));
+          i += 1;
+        }
+        out.push(
+          `<div class="md-table-wrap"><table><thead><tr>${headers
+            .map((h) => `<th>${formatInlineMarkdown(h)}</th>`)
+            .join('')}</tr></thead><tbody>${bodyRows
+            .map((r) => `<tr>${r.map((c) => `<td>${formatInlineMarkdown(c)}</td>`).join('')}</tr>`)
+            .join('')}</tbody></table></div>`
+        );
+        continue;
+      }
+
+      // Blockquote
+      if (trimmed.startsWith('>')) {
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith('>')) {
+          qLines.push(formatInlineMarkdown(lines[i].trim().replace(/^>\s?/, '')));
+          i += 1;
+        }
+        out.push(`<blockquote>${qLines.join('<br>')}</blockquote>`);
+        continue;
+      }
+
+      // Checklist (- [ ] / - [x])
+      if (/^[-*]\s+\[[ xX]\]\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^[-*]\s+\[[ xX]\]\s+/.test(lines[i].trim())) {
+          const cur = lines[i].trim();
+          const done = /^[-*]\s+\[[xX]\]/.test(cur);
+          const body = cur.replace(/^[-*]\s+\[[ xX]\]\s+/, '');
+          const isPending = body.includes('[미결]') || body.includes('[NEEDS INPUT');
+          items.push(
+            `<li class="md-check-item ${isPending ? 'is-pending' : ''}"><span class="md-check-box">${
+              done ? '[완료]' : isPending ? '[미결]' : '[검토]'
+            }</span><div>${formatInlineMarkdown(body)}</div></li>`
+          );
+          i += 1;
+        }
+        out.push(`<ul class="md-check-list">${items.join('')}</ul>`);
+        continue;
+      }
+
+      // Unordered list
+      if (/^[-*•]\s+/.test(trimmed)) {
+        const items = [];
+        while (
+          i < lines.length &&
+          /^[-*•]\s+/.test(lines[i].trim()) &&
+          !/^[-*]\s+\[[ xX]\]\s+/.test(lines[i].trim())
+        ) {
+          items.push(`<li>${formatInlineMarkdown(lines[i].trim().replace(/^[-*•]\s+/, ''))}</li>`);
+          i += 1;
+        }
+        out.push(`<ul>${items.join('')}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\d+\.\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          items.push(`<li>${formatInlineMarkdown(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`);
+          i += 1;
+        }
+        out.push(`<ol>${items.join('')}</ol>`);
+        continue;
+      }
+
+      // Paragraph
+      const pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].trim().startsWith('#') &&
+        !lines[i].trim().startsWith('```') &&
+        !lines[i].trim().startsWith('|') &&
+        !lines[i].trim().startsWith('>') &&
+        !/^[-*•]\s+/.test(lines[i].trim()) &&
+        !/^\d+\.\s+/.test(lines[i].trim())
+      ) {
+        pLines.push(formatInlineMarkdown(lines[i].trim()));
+        i += 1;
+      }
+      if (pLines.length) {
+        out.push(`<p>${pLines.join('<br>')}</p>`);
+      } else {
+        i += 1;
+      }
+    }
+    return out.join('');
+  }
+
+  function setEditorViewMode(mode) {
+    state.editorViewMode = mode === 'rendered' ? 'rendered' : 'raw';
+    const rawBtn = $('#mode-raw-btn');
+    const renBtn = $('#mode-render-btn');
+    const rawBox = $('#draft-md');
+    const renBox = $('#doc-rendered-view');
+    if (!rawBtn || !renBtn || !rawBox || !renBox) return;
+
+    const isRendered = state.editorViewMode === 'rendered';
+    rawBtn.setAttribute('aria-selected', String(!isRendered));
+    renBtn.setAttribute('aria-selected', String(isRendered));
+    rawBox.hidden = isRendered;
+    renBox.hidden = !isRendered;
+    if (isRendered) {
+      renBox.innerHTML = renderStructuredMarkdown(rawBox.value);
+    }
   }
 
   function updateLiveGauge() {
@@ -313,6 +526,217 @@
     const fill = $('#gauge-fill');
     fill.style.width = `${res.progress_pct}%`;
     fill.dataset.band = res.band_key;
+    if (state.editorViewMode === 'rendered') {
+      const renBox = $('#doc-rendered-view');
+      if (renBox) renBox.innerHTML = renderStructuredMarkdown(md);
+    }
+  }
+
+  // ── 5줄 단위 자동 확장(+5칸 스텝) 산문 요청서 대화창 & 작성방 컨트롤러 ──
+  function syncProseRowsStepFive() {
+    const ta = $('#request-prose-input');
+    const meta = $('#request-rows-meta');
+    if (!ta) return;
+
+    const val = ta.value || '';
+    const explicitLines = val.length === 0 ? 0 : val.split('\n').length;
+
+    // 화면 폭에서 자동 줄바꿈된 실제 시각적 줄 수를 함께 계산
+    const cs = window.getComputedStyle(ta);
+    const linePx = parseFloat(cs.lineHeight) || 24;
+    const padPx = (parseFloat(cs.paddingTop) || 10) + (parseFloat(cs.paddingBottom) || 10);
+    const prevRows = ta.rows;
+    ta.rows = 1;
+    ta.style.height = 'auto';
+    const measuredLines = val.length === 0
+      ? 0
+      : Math.max(1, Math.round((ta.scrollHeight - padPx) / linePx));
+    ta.style.height = '';
+
+    const filledLines = Math.max(explicitLines, measuredLines);
+    // 5줄 단위로 줄이 꽉 차면(5, 10, 15...) 아래로 5칸씩 늘어나는 스텝 구조
+    const targetRows = filledLines < 5
+      ? 5
+      : (Math.floor(filledLines / 5) + 1) * 5;
+
+    ta.rows = targetRows || prevRows || 5;
+    if (meta) {
+      meta.textContent = filledLines === 0
+        ? '대화창 5줄 (꽉 차면 +5칸씩 자동 확장)'
+        : `대화창 ${ta.rows}줄 (${filledLines}줄 입력됨 · 5줄 단위 자동 확장)`;
+    }
+  }
+
+  function syncAuthoringScopeHint() {
+    const tpl = state.selectedTemplate;
+    const proj = currentActiveProject();
+    const hint = $('#request-scope-hint');
+    const directBtn = $('#direct-replace-request-btn');
+    if (!tpl || !hint) return;
+
+    const cd = tpl.code || '00';
+    const existingDoc = proj
+      ? state.docs.find((d) => d.project_ab === proj.project_ab && d.template_cd === cd)
+      : null;
+
+    if (cd === '00') {
+      const anySubExisting = proj
+        ? state.docs.some((d) => d.project_ab === proj.project_ab && d.template_cd && d.template_cd !== '00')
+        : false;
+      hint.textContent = anySubExisting
+        ? 'CD=00 (개요 허브) · 실행 시 기존 하위 문서들은 OX 수정안으로 상정되고 미생성 문서는 즉시 채워집니다'
+        : 'CD=00 (개요 허브) · 실행 시 00~06 전체 초안 묶음을 한 번에 작성합니다';
+      if (directBtn) directBtn.hidden = !anySubExisting;
+    } else if (existingDoc) {
+      hint.textContent = `CD=${cd} · 이미 작성된 문서(${existingDoc.version_label || '초안'})가 있어 OX 수정안으로 먼저 상정하고 00 버전표를 갱신합니다`;
+      if (directBtn) directBtn.hidden = false;
+    } else {
+      hint.textContent = `CD=${cd} · 첫 초안을 마크다운 본문에 바로 채우고 00_개요 버전표를 자동 갱신합니다`;
+      if (directBtn) directBtn.hidden = true;
+    }
+  }
+
+  function renderProjectSuiteCards() {
+    const box = $('#project-suite-cards');
+    const badge = $('#suite-project-badge');
+    if (!box) return;
+    const proj = currentActiveProject();
+    if (badge && proj) {
+      badge.textContent = `AB=${proj.project_ab} · ${proj.title}`;
+    }
+
+    box.innerHTML = (state.templates || []).map((t) => {
+      const cd = t.code || '00';
+      const doc = proj
+        ? state.docs.find((d) => d.project_ab === proj.project_ab && d.template_cd === cd)
+        : null;
+      const isCur = state.selectedTemplate && state.selectedTemplate.id === t.id;
+      const shortLabel = (t.file_prefix || t.name).replace(/^\d+_/, '').split('<')[0].replace(/_$/, '');
+      const oxCnt = doc?.counts?.ox_pending || 0;
+      const statusText = oxCnt > 0
+        ? `OX ${oxCnt}`
+        : doc
+        ? (doc.version_label || '저장됨')
+        : '미생성';
+      const tagClass = oxCnt > 0 ? 'tag pending' : doc ? 'tag' : 'mono hint';
+      return `
+        <button type="button" class="suite-card" data-suite-tpl="${esc(t.id)}" aria-pressed="${isCur}">
+          <span class="suite-card-top">
+            <span class="mono">CD=${esc(cd)}</span>
+            <span class="${tagClass}">${esc(statusText)}</span>
+          </span>
+          <span class="suite-card-name">${esc(cd)}_${esc(shortLabel)}</span>
+        </button>
+      `;
+    }).join('');
+
+    box.querySelectorAll('[data-suite-tpl]').forEach((btn) => {
+      btn.onclick = () => {
+        $('#draft-md').value = '';
+        selectTemplate(btn.dataset.suiteTpl, true);
+      };
+    });
+  }
+
+  function renderAuthoringRoom(preserveTyping = false) {
+    const projs = state.authoring?.projects || [];
+    const projSel = $('#project-select');
+    const titleIn = $('#project-title-input');
+    const noteSel = $('#request-note-select');
+    if (!projSel || !noteSel) return;
+
+    if (projs.length && !projs.some((p) => p.project_ab === state.activeProjectAb)) {
+      state.activeProjectAb = projs[0].project_ab;
+    }
+    const proj = currentActiveProject();
+
+    projSel.innerHTML = projs.map((p) =>
+      `<option value="${esc(p.project_ab)}" ${p.project_ab === state.activeProjectAb ? 'selected' : ''}>[${esc(p.project_ab)}] ${esc(p.title)}</option>`
+    ).join('');
+    projSel.onchange = () => {
+      state.activeProjectAb = projSel.value;
+      state.activeRequestCode = null;
+      const nextProj = currentActiveProject();
+      if (nextProj && nextProj.package_id && nextProj.package_id !== state.selectedPackageId) {
+        state.selectedPackageId = nextProj.package_id;
+        renderPackageAndTemplates();
+      }
+      renderAuthoringRoom(false);
+      if (state.selectedTemplate) {
+        $('#draft-md').value = '';
+        selectTemplate(state.selectedTemplate.id, true);
+      }
+    };
+
+    if (proj && titleIn && !preserveTyping) {
+      titleIn.value = proj.title;
+    }
+
+    const sheets = (state.authoring?.request_sheets || []).filter(
+      (s) => s.project_ab === state.activeProjectAb
+    );
+    if (sheets.length && !sheets.some((s) => s.code === state.activeRequestCode)) {
+      state.activeRequestCode = sheets[0].code;
+    }
+    const sheet = currentActiveRequestSheet();
+
+    const statusKo = (st) =>
+      st === 'applied' ? '본문 반영됨' : st === 'ox_pending' ? 'OX 결재 대기' : '초안 작성 중';
+
+    noteSel.innerHTML = sheets.map((s) =>
+      `<option value="${esc(s.code)}" ${sheet && s.code === sheet.code ? 'selected' : ''}>${esc(s.version_label)} · ${esc(s.code)} (CD=${esc(s.template_cd)} · ${statusKo(s.status)})</option>`
+    ).join('');
+    noteSel.onchange = () => {
+      state.activeRequestCode = noteSel.value;
+      renderAuthoringRoom(false);
+    };
+
+    if (sheet) {
+      $('#req-code-pill').textContent = sheet.code;
+      const stTag = $('#req-status-tag');
+      stTag.textContent = statusKo(sheet.status);
+      stTag.className = sheet.status === 'applied' ? 'tag' : 'tag pending';
+      $('#req-file-preview').textContent = sheet.file_name;
+      $('#export-request-link').href = `/api/requests/${encodeURIComponent(sheet.code)}/export`;
+
+      if (!preserveTyping) {
+        $('#request-prose-input').value = sheet.prose_md || '';
+        syncProseRowsStepFive();
+      }
+
+      const strip = $('#request-linked-strip');
+      if (sheet.linked_changes && sheet.linked_changes.length) {
+        strip.hidden = false;
+        strip.innerHTML = sheet.linked_changes.map((lc) => `
+          <button type="button" class="linked-doc-pill" data-open-linked="${lc.doc_id}" data-linked-mode="${esc(lc.mode)}">
+            [${esc(lc.template_cd)}] ${esc(lc.doc_title)} (${lc.mode === 'ox_proposed' ? 'OX 검토 열기' : '본문 보기'})
+          </button>
+        `).join('');
+        strip.querySelectorAll('[data-open-linked]').forEach((btn) => {
+          btn.onclick = () => {
+            const did = Number(btn.dataset.openLinked);
+            const doc = state.docs.find((d) => d.id === did);
+            if (!doc) return;
+            state.activeDocId = doc.id;
+            renderSidebarAndMobileDocs();
+            if (btn.dataset.linkedMode === 'ox_proposed') {
+              switchNav('ox');
+            } else {
+              const tpl = state.templates.find((t) => t.code === doc.template_cd);
+              if (tpl) selectTemplate(tpl.id, true);
+              $('#draft-md').value = doc.clean_md || '';
+              updateLiveGauge();
+            }
+          };
+        });
+      } else {
+        strip.hidden = true;
+        strip.innerHTML = '';
+      }
+    }
+
+    renderProjectSuiteCards();
+    syncAuthoringScopeHint();
   }
 
   // ── 3-Tier Dual Brain Dropdown Controller (Gemini / Claude) ───
@@ -429,16 +853,20 @@
   }
 
   // ── Workspace & Document Rendering ────────────────────────────
-  async function refreshWorkspace() {
+  async function refreshWorkspace(preserveProseTyping = false) {
     const data = await api('/api/workspace');
     state.docs = data.docs || [];
     state.todos = data.todos || [];
+    if (data.authoring) {
+      state.authoring = data.authoring;
+    }
     if (!state.activeDocId && state.docs.length) {
       state.activeDocId = state.docs[0].id;
     } else if (state.activeDocId && !state.docs.some((d) => d.id === state.activeDocId)) {
       state.activeDocId = state.docs.length ? state.docs[0].id : null;
     }
     renderSidebarAndMobileDocs();
+    renderAuthoringRoom(preserveProseTyping);
     if (state.activeNav === 'docs') renderDocsPane();
     if (state.activeNav === 'ox') renderOxPane();
   }
@@ -504,7 +932,15 @@
 
     $$('[data-subtab]').forEach((b) => b.setAttribute('aria-selected', b.dataset.subtab === state.activeSubtab));
     $('#subtab-items').hidden = state.activeSubtab !== 'items';
+    const renPane = $('#subtab-rendered');
+    if (renPane) renPane.hidden = state.activeSubtab !== 'rendered';
     $('#subtab-source').hidden = state.activeSubtab !== 'source';
+
+    if (state.activeSubtab === 'rendered') {
+      const box = $('#docs-rendered-box');
+      if (box) box.innerHTML = renderStructuredMarkdown(doc.clean_md || '');
+      return;
+    }
 
     if (state.activeSubtab === 'source') {
       $('#source-pre').textContent = doc.clean_md || '';
@@ -965,6 +1401,246 @@
 
     $('#draft-md').addEventListener('input', updateLiveGauge);
 
+    const rawModeBtn = $('#mode-raw-btn');
+    const renModeBtn = $('#mode-render-btn');
+    if (rawModeBtn && renModeBtn) {
+      rawModeBtn.onclick = () => setEditorViewMode('raw');
+      renModeBtn.onclick = () => setEditorViewMode('rendered');
+    }
+
+    const proseInput = $('#request-prose-input');
+    if (proseInput) {
+      proseInput.addEventListener('input', syncProseRowsStepFive);
+      window.addEventListener('resize', syncProseRowsStepFive);
+    }
+
+    const newProjBtn = $('#new-project-btn');
+    if (newProjBtn) {
+      newProjBtn.onclick = async () => {
+        const entered = prompt('새 기획서 프로젝트(게임·서비스·과제) 제목을 입력해 주세요', '');
+        if (entered === null || !entered.trim()) return;
+        newProjBtn.disabled = true;
+        try {
+          const res = await api('/api/projects', {
+            method: 'POST',
+            body: JSON.stringify({
+              title: entered.trim(),
+              package_id: state.selectedPackageId,
+            }),
+          });
+          state.activeProjectAb = res.project.project_ab;
+          state.activeRequestCode = res.request_sheet.code;
+          await refreshWorkspace(false);
+          $('#draft-md').value = '';
+          if (state.templates.length) selectTemplate(state.templates[0].id, true);
+          notify(`새 프로젝트 [${res.project.project_ab}] ${res.project.title} 및 첫 요청서(${res.request_sheet.file_name})가 준비되었습니다.`);
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          newProjBtn.disabled = false;
+        }
+      };
+    }
+
+    const newNoteBtn = $('#new-request-note-btn');
+    if (newNoteBtn) {
+      newNoteBtn.onclick = async () => {
+        newNoteBtn.disabled = true;
+        try {
+          const cd = state.selectedTemplate?.code || '00';
+          const sheet = await api('/api/requests/new-note', {
+            method: 'POST',
+            body: JSON.stringify({
+              project_ab: state.activeProjectAb,
+              template_cd: cd,
+            }),
+          });
+          state.activeRequestCode = sheet.code;
+          await refreshWorkspace(false);
+          $('#request-prose-input').focus();
+          notify(`이전 요청서와 분리된 새 요청서(${sheet.file_name})가 추가되었습니다.`);
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          newNoteBtn.disabled = false;
+        }
+      };
+    }
+
+    const tempSaveBtn = $('#temp-save-request-btn');
+    if (tempSaveBtn) {
+      tempSaveBtn.onclick = async () => {
+        tempSaveBtn.disabled = true;
+        try {
+          const curSheet = currentActiveRequestSheet();
+          const res = await api('/api/requests/draft', {
+            method: 'POST',
+            body: JSON.stringify({
+              code: curSheet?.status === 'draft' ? curSheet.code : null,
+              project_ab: state.activeProjectAb,
+              project_title: $('#project-title-input')?.value?.trim() || null,
+              package_id: state.selectedPackageId,
+              template_cd: state.selectedTemplate?.code || '00',
+              prose_md: $('#request-prose-input')?.value || '',
+            }),
+          });
+          state.activeRequestCode = res.request_sheet.code;
+          await refreshWorkspace(true);
+          renderAuthoringRoom(true);
+          notify(`요청서 임시저장 완료 (${res.request_sheet.file_name})`);
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          tempSaveBtn.disabled = false;
+        }
+      };
+    }
+
+    const runRequestExecution = async (forceDirectReplace) => {
+      const prose = ($('#request-prose-input')?.value || '').trim();
+      if (!prose) {
+        notify('작성방 대화창에 기획 의도나 보완 지시를 한 줄 이상 입력해 주세요.', true);
+        return;
+      }
+      const execBtn = $('#execute-request-btn');
+      const directBtn = $('#direct-replace-request-btn');
+      if (execBtn) execBtn.disabled = true;
+      if (directBtn) directBtn.disabled = true;
+      try {
+        const curSheet = currentActiveRequestSheet();
+        const res = await api('/api/requests/execute', {
+          method: 'POST',
+          body: JSON.stringify({
+            code: curSheet?.status === 'draft' ? curSheet.code : null,
+            project_ab: state.activeProjectAb,
+            project_title: $('#project-title-input')?.value?.trim() || null,
+            package_id: state.selectedPackageId,
+            template_cd: state.selectedTemplate?.code || '00',
+            prose_md: prose,
+            force_direct_replace: Boolean(forceDirectReplace),
+            brain_profile: currentBrainPayload(),
+          }),
+        });
+        state.activeRequestCode = res.request_sheet.code;
+        if (res.primary_doc_id) state.activeDocId = res.primary_doc_id;
+        await refreshWorkspace(false);
+
+        const targetDoc = state.docs.find((d) => d.id === res.primary_doc_id);
+        if (targetDoc) {
+          $('#draft-md').value = targetDoc.clean_md || '';
+          updateLiveGauge();
+        }
+
+        if (res.ox_proposals_created > 0) {
+          notify(
+            `요청서 ${res.request_sheet.code} 봉인 완료 · 기존 문서 보호를 위해 OX 수정안 ${res.ox_proposals_created}건을 올렸습니다. OX 수정안 검토 탭에서 O 승인 시 ${res.request_sheet.version_label} 버전으로 반영됩니다.`
+          );
+        } else {
+          notify(
+            `요청서 ${res.request_sheet.file_name} 봉인 및 기획서 ${res.direct_docs_written}종 초안 작성 완료 (${res.agent_used})`
+          );
+        }
+      } catch (err) {
+        notify(err.message, true);
+      } finally {
+        if (execBtn) execBtn.disabled = false;
+        if (directBtn) directBtn.disabled = false;
+      }
+    };
+
+    const execReqBtn = $('#execute-request-btn');
+    if (execReqBtn) {
+      execReqBtn.onclick = () => runRequestExecution(false);
+    }
+    const directReqBtn = $('#direct-replace-request-btn');
+    if (directReqBtn) {
+      directReqBtn.onclick = () => runRequestExecution(true);
+    }
+
+    const memForm = $('#memory-search-form');
+    if (memForm) {
+      memForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const q = ($('#memory-query-input')?.value || '').trim();
+        const onlyCur = $('#memory-project-only')?.checked;
+        const box = $('#memory-search-results');
+        const btn = $('#run-memory-search-btn');
+        if (!box) return;
+        if (btn) btn.disabled = true;
+        try {
+          const params = new URLSearchParams({
+            q,
+            rounds: '3',
+            budget: '10000',
+          });
+          if (onlyCur && state.activeProjectAb) {
+            params.set('project_ab', state.activeProjectAb);
+          }
+          const rep = await api(`/api/memory/search?${params.toString()}`);
+          if (!rep.hits || !rep.hits.length) {
+            box.innerHTML = `<div class="empty-guide">조건에 맞는 요청서 기억이 없습니다.${
+              rep.unknown_terms?.length ? ` (기록 미등재 낱말: ${esc(rep.unknown_terms.join(', '))})` : ''
+            }</div>`;
+            return;
+          }
+          const unknownBanner = rep.unknown_terms?.length
+            ? `<p class="hint">기록에 없는 낱말(추측 배제): <span class="mono">${esc(rep.unknown_terms.join(', '))}</span></p>`
+            : '';
+          box.innerHTML = `
+            <div class="hint mono">1~${rep.rounds_executed}차 선별 완료 · 적중 ${rep.hits.length}건 · 복원 분량 ${rep.used_tokens.toLocaleString()} / ${rep.budget_tokens.toLocaleString()} 토큰</div>
+            ${unknownBanner}
+            ${rep.hits.map((h) => `
+              <div class="memory-hit-card">
+                <div class="memory-hit-meta">
+                  <span class="tag">${h.round}차 포집</span>
+                  <span class="mono">${esc(h.code)}</span>
+                  <span class="mono">${esc(h.file_name)}</span>
+                  <span>점수 ${h.score} · ${h.bundle_tokens.toLocaleString()} 토큰</span>
+                </div>
+                <div class="memory-hit-prose">${esc(h.request_prose_md)}</div>
+                ${(h.linked_specs || []).map((ls) => `
+                  <div class="memory-linked-excerpt">
+                    <strong>[${esc(ls.template_cd)}] ${esc(ls.doc_title)} (${esc(ls.version_label)})</strong>\n${esc((ls.excerpt_md || '').slice(0, 420))}${(ls.excerpt_md || '').length > 420 ? '...' : ''}
+                  </div>
+                `).join('')}
+                <div class="row-actions">
+                  <button type="button" class="btn-quiet" data-mem-load-req="${esc(h.code)}" data-mem-ab="${esc(h.project_ab)}">이 요청서 열람</button>
+                  ${(h.linked_specs || []).map((ls) =>
+                    `<button type="button" class="linked-doc-pill" data-mem-open-doc="${ls.doc_id}">[${esc(ls.template_cd)}] 기획서 본문 열기</button>`
+                  ).join('')}
+                </div>
+              </div>
+            `).join('')}
+          `;
+
+          box.querySelectorAll('[data-mem-load-req]').forEach((b) => {
+            b.onclick = () => {
+              state.activeProjectAb = b.dataset.memAb || state.activeProjectAb;
+              state.activeRequestCode = b.dataset.memLoadReq;
+              renderAuthoringRoom(false);
+            };
+          });
+          box.querySelectorAll('[data-mem-open-doc]').forEach((b) => {
+            b.onclick = () => {
+              const did = Number(b.dataset.memOpenDoc);
+              const doc = state.docs.find((d) => d.id === did);
+              if (!doc) return;
+              state.activeDocId = doc.id;
+              renderSidebarAndMobileDocs();
+              const tpl = state.templates.find((t) => t.code === doc.template_cd);
+              if (tpl) selectTemplate(tpl.id, true);
+              $('#draft-md').value = doc.clean_md || '';
+              updateLiveGauge();
+            };
+          });
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      };
+    }
+
     $('#load-sample-pkg-btn').onclick = () => {
       $('#custom-pkg-json').value = state.samplePackageJson || '';
     };
@@ -1011,15 +1687,17 @@
       const btn = $('#save-draft-btn');
       btn.disabled = true;
       try {
-        const md = $('#draft-md').value;
-        const res = await api('/api/prd/import', {
-          method: 'POST',
-          body: JSON.stringify({
-            text: md,
-            file_name: `${state.selectedPackageId}_draft.md`,
-            package_id: state.selectedPackageId,
-          }),
-        });
+      const md = $('#draft-md').value;
+      const curProj = currentActiveProject();
+      const curTpl = state.selectedTemplate;
+      const res = await api('/api/prd/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          text: md,
+          file_name: `${curProj ? curProj.project_ab : state.selectedPackageId}_${curTpl ? curTpl.code : 'draft'}.md`,
+          package_id: state.selectedPackageId,
+        }),
+      });
         state.activeDocId = res.doc_id;
         notify(`${res.title} 저장 완료 (신규 ${res.added}개 · 갱신 ${res.updated}개)`);
         await refreshWorkspace();
@@ -1358,9 +2036,10 @@ forginator local-worker --server "${origin}" --token "${res.token}"`;
     state.samplePackageJson = meta.sample_package_json || '';
     state.brainCatalog = brainCat || DEFAULT_BRAIN_CATALOG;
 
+    await Promise.all([refreshWorkspace(), refreshMcpControlPlane()]);
     renderPackageAndTemplates();
     renderBrainSelectors();
-    await Promise.all([refreshWorkspace(), refreshMcpControlPlane()]);
+    renderAuthoringRoom(false);
   }
 
   document.addEventListener('DOMContentLoaded', init);
