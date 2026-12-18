@@ -44,18 +44,23 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 rustup target add wasm32-unknown-unknown
 
-echo "[3/6] 최신 GitHub main 소스 다운로드 및 순정 Rust(WASM + 서버) 릴리스 조립 중..."
+echo "[3/6] 최신 GitHub main 소스 확인 및 순정 Rust(WASM + 서버) 릴리스 바이너리 준비 중..."
 SRC_DIR="/tmp/forginator-src"
-rm -rf "$SRC_DIR"
-git clone --depth 1 "$REPO_URL" "$SRC_DIR"
-mkdir -p "$CARGO_TARGET_DIR"
-ln -sfn "$CARGO_TARGET_DIR" "$SRC_DIR/target"
-cd "$SRC_DIR"
-
-cargo build --release -p spec-wasm --target wasm32-unknown-unknown
-cargo build --release -p spec-server
-
 BIN_PATH="$CARGO_TARGET_DIR/release/forginator"
+
+# 직전에 이미 빌드된 최신 바이너리가 /tmp 에 있으면 재컴파일을 건너뛰어 5초 만에 배포합니다.
+if [[ ! -f "$BIN_PATH" || "${FORCE_REBUILD:-0}" == "1" ]]; then
+  rm -rf "$SRC_DIR"
+  git clone --depth 1 "$REPO_URL" "$SRC_DIR"
+  mkdir -p "$CARGO_TARGET_DIR"
+  ln -sfn "$CARGO_TARGET_DIR" "$SRC_DIR/target"
+  cd "$SRC_DIR"
+
+  cargo build --release -p spec-wasm --target wasm32-unknown-unknown
+  cargo build --release -p spec-server
+else
+  echo " -> 방금 조립된 최신 바이너리를 재사용합니다: $BIN_PATH"
+fi
 if [[ ! -f "$BIN_PATH" ]]; then
   echo "오류: 빌드된 forginator 바이너리를 찾을 수 없습니다."
   exit 1
@@ -80,50 +85,61 @@ chmod 600 "$SSH_DIR/id_rsa" "$SSH_DIR/id_rsa-cert.pub"
 
 SSH_OPTS=(-i "$SSH_DIR/id_rsa" -o "CertificateFile=$SSH_DIR/id_rsa-cert.pub" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15)
 
-echo "[5/6] 조립된 바이너리를 서버로 전송하고 forgi 서비스만 안전하게 기동합니다..."
+echo "[5/6] 조립된 바이너리를 서버로 전송하고 Cloudflare 터널 포트와 forgi 서비스를 맞춥니다..."
+# 터널 로그에 forgi.nators.app 의 목표 포트가 찍히도록 외부 요청을 1회 먼저 발생시킵니다.
+curl -s -o /dev/null "${PUBLIC_URL}/healthz" || true
 scp "${SSH_OPTS[@]}" "$BIN_PATH" "${SSH_USER}@${SSH_IP}:/tmp/forginator.new"
 
 ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_IP}" "PUBLIC_URL='$PUBLIC_URL' bash -s" <<'REMOTE_EOF'
 set -euo pipefail
 
-# 1) 기존에 등록된 forgi.service 가 있으면 그 ExecStart 경로와 포트를 그대로 존중합니다.
+# 0) 서버에 이미 만들어져 있던 forgi 관련 서비스·폴더·터널 포트 탐색 (비밀값은 절대 출력하지 않음)
+echo " -> 실행 중인 관련 서비스 확인:"
+sudo systemctl list-unit-files --type=service | grep -iE 'forgi|todo|cloudflared|caddy|nginx' || true
+
 UNIT_FILE=""
-for candidate in /etc/systemd/system/forgi.service /etc/systemd/system/forginator.service; do
+for candidate in /etc/systemd/system/forgi.service /etc/systemd/system/forginator.service /lib/systemd/system/forgi.service; do
   if sudo test -f "$candidate"; then
     UNIT_FILE="$candidate"
     break
   fi
 done
 
-# cloudflared 터널 설정에 연결된 forgi.nators.app 로컬 포트가 있으면 자동 감지 (기본 3000)
-DETECTED_PORT="$(sudo grep -RhoE -A 3 'forgi\.nators\.app' /etc/cloudflared /root/.cloudflared /home/*/.cloudflared 2>/dev/null | grep -oE 'localhost:[0-9]+|127\.0\.0\.1:[0-9]+' | head -n 1 | cut -d: -f2 || true)"
-TARGET_PORT="${DETECTED_PORT:-3000}"
+# 1) Cloudflare 터널(로컬 yml 또는 원격 관리형 journalctl 로그) / Nginx 에서 forgi.nators.app 이 가리키는 정확한 포트 추출
+DETECTED_PORT="$(sudo grep -RhoE -A 4 'forgi\.nators\.app' /etc/cloudflared /root/.cloudflared /home/*/.cloudflared /etc/nginx /etc/caddy 2>/dev/null | grep -oE '(localhost|127\.0\.0\.1):[0-9]+' | head -n 1 | cut -d: -f2 || true)"
+
+if [[ -z "$DETECTED_PORT" ]]; then
+  # 원격 대시보드형 cloudflared 터널은 502 발생 시 journalctl 에 dial tcp 127.0.0.1:<PORT> 를 남깁니다.
+  DETECTED_PORT="$(sudo journalctl -u 'cloudflared*' -n 50 --no-pager 2>/dev/null | grep -i 'forgi' | grep -oE '(localhost|127\.0\.0\.1):[0-9]+' | tail -n 1 | cut -d: -f2 || true)"
+fi
+if [[ -z "$DETECTED_PORT" ]]; then
+  DETECTED_PORT="$(sudo journalctl -u 'cloudflared*' -n 30 --no-pager 2>/dev/null | grep 'connection refused' | grep -oE '(localhost|127\.0\.0\.1):[0-9]+' | tail -n 1 | cut -d: -f2 || true)"
+fi
+
+# 기존 서비스 파일이나 환경파일에 적힌 PORT 도 확인
+UNIT_PORT=""
+if [[ -n "$UNIT_FILE" ]]; then
+  UNIT_PORT="$(sudo grep -oE 'PORT=[0-9]+' "$UNIT_FILE" | head -n 1 | cut -d= -f2 || true)"
+  ENV_F="$(sudo grep -E '^EnvironmentFile=' "$UNIT_FILE" | head -n 1 | cut -d= -f2- | sed 's/^-//' || true)"
+  if [[ -z "$UNIT_PORT" && -n "$ENV_F" ]] && sudo test -f "$ENV_F"; then
+    UNIT_PORT="$(sudo grep -E '^PORT=' "$ENV_F" | head -n 1 | cut -d= -f2 | tr -d ' "\r' || true)"
+  fi
+fi
+
+TARGET_PORT="${DETECTED_PORT:-${UNIT_PORT:-3000}}"
+echo " -> 감지된 터널 포트: [${DETECTED_PORT:-없음}], 서비스 지정 포트: [${UNIT_PORT:-없음}] => 적용 포트: ${TARGET_PORT}"
 
 if [[ -n "$UNIT_FILE" ]]; then
   SERVICE_NAME="$(basename "$UNIT_FILE" .service)"
   RAW_EXEC="$(sudo grep -E '^ExecStart=' "$UNIT_FILE" | head -n 1 | cut -d= -f2- | awk '{print $1}')"
   TARGET_BIN="${RAW_EXEC:-/usr/local/bin/forginator}"
-  UNIT_PORT="$(sudo grep -oE 'PORT=[0-9]+' "$UNIT_FILE" | head -n 1 | cut -d= -f2 || true)"
-  if [[ -n "$UNIT_PORT" ]]; then
-    TARGET_PORT="$UNIT_PORT"
-  fi
-  echo " -> 기존 등록된 서비스 발견: ${SERVICE_NAME} (바이너리 위치: ${TARGET_BIN}, 포트: ${TARGET_PORT})"
 
-  # 외부 환경파일이나 서비스 내에 PUBLIC_ORIGIN 이 빠져 있으면 Cloudflare Tunnel Host 검증 통과용 드롭인만 안전하게 추가합니다.
-  ENV_FILE_PATH="$(sudo grep -E '^EnvironmentFile=' "$UNIT_FILE" | head -n 1 | cut -d= -f2- | sed 's/^-//' || true)"
-  HAS_ORIGIN="0"
-  if sudo grep -q 'PUBLIC_ORIGIN=' "$UNIT_FILE" 2>/dev/null; then
-    HAS_ORIGIN="1"
-  elif [[ -n "$ENV_FILE_PATH" ]] && sudo test -f "$ENV_FILE_PATH" && sudo grep -q 'PUBLIC_ORIGIN=' "$ENV_FILE_PATH" 2>/dev/null; then
-    HAS_ORIGIN="1"
-  fi
-  if [[ "$HAS_ORIGIN" == "0" ]]; then
-    sudo mkdir -p "/etc/systemd/system/${SERVICE_NAME}.service.d"
-    sudo tee "/etc/systemd/system/${SERVICE_NAME}.service.d/public-origin.conf" >/dev/null <<DROPIN_EOF
+  sudo mkdir -p "/etc/systemd/system/${SERVICE_NAME}.service.d"
+  sudo tee "/etc/systemd/system/${SERVICE_NAME}.service.d/public-origin.conf" >/dev/null <<DROPIN_EOF
 [Service]
 Environment="PUBLIC_ORIGIN=${PUBLIC_URL}"
+Environment="PORT=${TARGET_PORT}"
 DROPIN_EOF
-  fi
 
   sudo mkdir -p "$(dirname "$TARGET_BIN")"
   sudo install -m 0755 /tmp/forginator.new "$TARGET_BIN"
@@ -135,8 +151,6 @@ DROPIN_EOF
 else
   SERVICE_NAME="forgi"
   TARGET_BIN="/usr/local/bin/forginator"
-  echo " -> 신규 forgi.service 생성 (포트: ${TARGET_PORT})"
-
   sudo mkdir -p /etc/forginator /var/lib/forginator/data
   if ! sudo test -f /etc/forginator/brain.env; then
     RAND_SEC="$(openssl rand -hex 32)"
@@ -149,6 +163,13 @@ MCP_TUNNEL_SECRET=${RAND_SEC}
 ENV_EOF
     sudo chmod 600 /etc/forginator/brain.env
   fi
+
+  sudo mkdir -p "/etc/systemd/system/forgi.service.d"
+  sudo tee "/etc/systemd/system/forgi.service.d/public-origin.conf" >/dev/null <<DROPIN_EOF
+[Service]
+Environment="PUBLIC_ORIGIN=${PUBLIC_URL}"
+Environment="PORT=${TARGET_PORT}"
+DROPIN_EOF
 
   sudo install -m 0755 /tmp/forginator.new "$TARGET_BIN"
   rm -f /tmp/forginator.new
@@ -176,9 +197,9 @@ fi
 
 sleep 2
 sudo systemctl is-active "$SERVICE_NAME"
-# 서비스가 실제 바인딩한 포트 확인 후 로컬 헬스체크
-ACTUAL_PORT="$(sudo ss -tlnp | grep forgi | grep -oE ':[0-9]+' | head -n 1 | tr -d ':' || echo "$TARGET_PORT")"
-echo " -> 서버 내부 헬스체크 (127.0.0.1:${ACTUAL_PORT}/healthz): $(curl -fsS "http://127.0.0.1:${ACTUAL_PORT}/healthz")"
+echo " -> 현재 열려 있는 로컬 리스닝 포트 목록:"
+sudo ss -tlnp | grep -E 'forgi|todo|node|cloudflared|nginx' || true
+echo " -> 서버 내부 헬스체크 (127.0.0.1:${TARGET_PORT}/healthz): $(curl -fsS "http://127.0.0.1:${TARGET_PORT}/healthz")"
 REMOTE_EOF
 
 echo "[6/6] 외부 도메인(${PUBLIC_URL}/healthz) 연결 확인 중..."
