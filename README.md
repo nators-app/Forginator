@@ -52,7 +52,7 @@ cargo run --release -p spec-server
 
 브라우저에서 `http://localhost:3000`을 열고 첫 오너 이메일과 비밀번호(8자 이상)를 등록하면 즉시 외부 가입이 잠긴 본인 전용 저장소가 열린다.
 
-이 저장소는 공개 오픈소스 설계도 형태로 제공되어 코드 안에 어떤 개인 AWS 계정·서버 비밀키도 들어 있지 않으므로, **누구나 저장소를 복제해 본인의 개인 AWS(EC2·Lightsail), VPS, 사내 서버 또는 로컬 PC와 본인 Supabase 금고([docs/SUPABASE_VAULT_SCHEMA.sql](docs/SUPABASE_VAULT_SCHEMA.sql))에 등록해 독립된 개인 폐쇄형 기획서 MCP로 운영**할 수 있다. 상세 서버 등록 절차는 [docs/AWS_BRAIN_CLI_SETUP.md](docs/AWS_BRAIN_CLI_SETUP.md)를 따른다.
+이 저장소는 공개 오픈소스 설계도 형태로 제공되어 코드 안에 어떤 개인 AWS 계정·서버 비밀키도 들어 있지 않으므로, **누구나 저장소를 복제해 본인의 개인 AWS(EC2·Lightsail), 무료 호스팅(Render `render.yaml` 원클릭 · Railway · Fly.io), 사내 서버 또는 로컬 PC와 본인 Supabase 금고([docs/SUPABASE_VAULT_SCHEMA.sql](docs/SUPABASE_VAULT_SCHEMA.sql))에 등록해 독립된 개인 폐쇄형 기획서 MCP로 운영**할 수 있다. Render 무료 플랜에서는 루트 [render.yaml](render.yaml) 블루프린트로 연결하면 `RENDER_EXTERNAL_URL`과 서명 열쇠가 자동 주입되어 별도 도메인 설정 없이 바로 작동한다. 상세 서버 등록 절차는 [docs/AWS_BRAIN_CLI_SETUP.md](docs/AWS_BRAIN_CLI_SETUP.md)를 따른다.
 
 ### 단계별 작동 화면
 
@@ -90,7 +90,8 @@ cargo run --release -p spec-server
 ```text
 Forginator/
 ├── Cargo.toml                     # 순정 Rust 워크스페이스 정의
-├── Dockerfile                     # 멀티스테이지 컨테이너 빌드 (비특권 유저 · 폐쇄형 기본값)
+├── Dockerfile                     # 멀티스테이지 컨테이너 빌드 (AWS · Render · Fly · 로컬 공용)
+├── render.yaml                    # Render 무료 플랜(Free Tier) 원클릭 배포 블루프린트
 ├── .env.example                   # 서버 외부 격리 환경파일 템플릿 (.env 는 Git 제외)
 ├── PRD.md                         # 제품 요구사항 정의서 및 검증 기록
 ├── README.md                      # 서비스 소개, 실행법, 화면 시연, 구조 안내

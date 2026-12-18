@@ -88,8 +88,28 @@ async fn main() {
         }
     }
 
+    // AWS/VPS(PUBLIC_ORIGIN) 뿐 아니라 무료 클라우드 호스팅(Render RENDER_EXTERNAL_URL,
+    // Railway RAILWAY_PUBLIC_DOMAIN, Fly.io FLY_APP_NAME)의 자동 주입 도메인도 즉시 인식합니다.
     let public_origin = std::env::var("PUBLIC_ORIGIN")
         .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("RENDER_EXTERNAL_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("RAILWAY_PUBLIC_DOMAIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|d| format!("https://{}", d.trim()))
+        })
+        .or_else(|| {
+            std::env::var("FLY_APP_NAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|app| format!("https://{}.fly.dev", app.trim()))
+        })
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty());
 

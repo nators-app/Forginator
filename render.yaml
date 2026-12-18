@@ -1,0 +1,20 @@
+# Render Free Tier 1-Click Blueprint (무료 호스팅 원클릭 배포 규격)
+# AWS 없이 무료로 구동하려는 사용자는 Render 에서 New -> Blueprint 로 이 저장소를 연결하면
+# RENDER_EXTERNAL_URL 과 난수 서명 열쇠가 자동 주입되어 즉시 폐쇄형 기획서 MCP 서버가 열립니다.
+services:
+  - type: web
+    name: forginator-mcp
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: ALLOW_SIGNUP
+        value: "false"
+      - key: MCP_TUNNEL_SECRET
+        generateValue: true
+      - key: BRAIN_SESSION_TTL_SECS
+        value: "1800"
+      - key: SUPABASE_VAULT_URL
+        sync: false
+      - key: SUPABASE_VAULT_KEY
+        sync: false
