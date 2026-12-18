@@ -1,4 +1,4 @@
-use crate::store::ResolvedBrainKeys;
+use crate::security_shield::{JitBrainKeys, SecurityVaultController};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -362,7 +362,7 @@ fn base_claude_models() -> Vec<(String, String)> {
 /// 실시간으로 사용 가능한 최신 모델을 조회해 기본 라인업(Gemini 4 원소 계열 · Claude 5.5/Fable 5.2)과 병합합니다.
 pub async fn brain_catalog_status_live(
     http: &Client,
-    keys: &ResolvedBrainKeys,
+    vault: &SecurityVaultController,
     force_refresh: bool,
 ) -> Value {
     let lock = CATALOG_CACHE.get_or_init(|| RwLock::new(None));
@@ -375,8 +375,20 @@ pub async fn brain_catalog_status_live(
         }
     }
 
-    let gemini_key = keys.gemini_key.clone();
-    let claude_key = keys.claude_key.clone();
+    let (gem_configured, cld_configured) = vault.peek_configured_flags().await;
+    let jit = if force_refresh {
+        Some(vault.checkout_jit_keys_for_review().await)
+    } else {
+        None
+    };
+    let gemini_key = jit
+        .as_ref()
+        .and_then(|j| j.gemini_key.as_ref())
+        .map(|k| k.as_str().to_string());
+    let claude_key = jit
+        .as_ref()
+        .and_then(|j| j.claude_key.as_ref())
+        .map(|k| k.as_str().to_string());
 
     let agy_bin = std::env::var("AGY_CLI_BIN").unwrap_or_else(|_| "agy".into());
     let gemini_bin = std::env::var("GEMINI_CLI_BIN").unwrap_or_else(|_| "gemini".into());
@@ -477,9 +489,9 @@ pub async fn brain_catalog_status_live(
         "server_status": {
             "agy_cli_installed": agy_cli,
             "gemini_cli_installed": gemini_cli || agy_cli,
-            "gemini_api_configured": gemini_key.is_some(),
+            "gemini_api_configured": gem_configured || gemini_key.is_some(),
             "claude_cli_installed": claude_cli,
-            "claude_api_configured": claude_key.is_some(),
+            "claude_api_configured": cld_configured || claude_key.is_some(),
             "live_sources": live_sources,
         },
         "families": [
@@ -544,7 +556,7 @@ struct RawOxItem {
 /// 기획서 검토를 수행합니다. 클라이언트로 원본 API 키를 내려보내지 않습니다.
 pub async fn run_ontology_review(
     http: &Client,
-    keys: &ResolvedBrainKeys,
+    keys: &JitBrainKeys,
     packet: &OntologyPacket,
     proposal_id: &str,
     now_iso: &str,
@@ -565,10 +577,9 @@ pub async fn run_ontology_review(
                 }
             }
             if let Some(k) = &keys.gemini_key {
-                if !k.trim().is_empty() {
-                    if let Ok((agent, items)) =
-                        call_gemini_api(http, k.trim(), &profile, packet).await
-                    {
+                let ks = k.as_str().trim();
+                if !ks.is_empty() {
+                    if let Ok((agent, items)) = call_gemini_api(http, ks, &profile, packet).await {
                         if !items.is_empty() {
                             return wrap_proposal(packet, proposal_id, now_iso, &agent, items);
                         }
@@ -593,9 +604,10 @@ pub async fn run_ontology_review(
                 }
             }
             if let Some(k) = &keys.claude_key {
-                if !k.trim().is_empty() {
+                let ks = k.as_str().trim();
+                if !ks.is_empty() {
                     if let Ok((agent, items)) =
-                        call_anthropic_api(http, k.trim(), &profile, packet).await
+                        call_anthropic_api(http, ks, &profile, packet).await
                     {
                         if !items.is_empty() {
                             return wrap_proposal(packet, proposal_id, now_iso, &agent, items);
@@ -681,7 +693,7 @@ fn wrap_proposal(
 async fn call_claude_cli(
     profile: &SanitizedBrainProfile,
     packet: &OntologyPacket,
-    keys: &ResolvedBrainKeys,
+    keys: &JitBrainKeys,
 ) -> Result<(String, Vec<OxPatchItem>), String> {
     let bin = std::env::var("CLAUDE_CLI_BIN").unwrap_or_else(|_| "claude".into());
     let instruction = match profile.effort {
@@ -713,7 +725,7 @@ async fn call_claude_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(ck) = &keys.claude_key {
-        cmd.env("ANTHROPIC_API_KEY", ck);
+        cmd.env("ANTHROPIC_API_KEY", ck.as_str());
     } else if keys.claude_env_blocked {
         cmd.env_remove("ANTHROPIC_API_KEY");
     }
@@ -746,7 +758,7 @@ async fn call_claude_cli(
 async fn call_gemini_or_agy_cli(
     profile: &SanitizedBrainProfile,
     packet: &OntologyPacket,
-    keys: &ResolvedBrainKeys,
+    keys: &JitBrainKeys,
 ) -> Result<(String, Vec<OxPatchItem>), String> {
     let agy_bin = std::env::var("AGY_CLI_BIN").unwrap_or_else(|_| "agy".into());
     let sandbox_dir = std::env::temp_dir().join("forginator-cli-empty");
@@ -774,7 +786,7 @@ async fn call_gemini_or_agy_cli(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(gk) = &keys.gemini_key {
-            agy_cmd.env("GEMINI_API_KEY", gk);
+            agy_cmd.env("GEMINI_API_KEY", gk.as_str());
         } else if keys.gemini_env_blocked {
             agy_cmd.env_remove("GEMINI_API_KEY");
         }
@@ -816,7 +828,7 @@ async fn call_gemini_or_agy_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(gk) = &keys.gemini_key {
-        gem_cmd.env("GEMINI_API_KEY", gk);
+        gem_cmd.env("GEMINI_API_KEY", gk.as_str());
     } else if keys.gemini_env_blocked {
         gem_cmd.env_remove("GEMINI_API_KEY");
     }

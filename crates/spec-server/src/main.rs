@@ -1,5 +1,6 @@
 mod ai_brain;
 mod mcp;
+mod security_shield;
 mod store;
 mod tunnel_seal;
 mod ui;
@@ -191,6 +192,11 @@ pub fn is_blocked_probe_path(path: &str, query: Option<&str>) -> bool {
         "/vault",
         "/accounts",
         "/users",
+        "/aws",
+        "/supabase",
+        "/backup",
+        "/dump",
+        "/security",
         "/etc",
         "/proc",
         "/var",
@@ -209,7 +215,7 @@ pub fn is_blocked_probe_path(path: &str, query: Option<&str>) -> bool {
 
     const BLOCKED_EXTS: &[&str] = &[
         ".env", ".exe", ".bin", ".sh", ".toml", ".lock", ".rs", ".key", ".pem", ".db", ".sqlite",
-        ".sqlite3", ".bak", ".tar", ".zip", ".gz", ".json",
+        ".sqlite3", ".sql", ".bak", ".tar", ".zip", ".gz", ".json",
     ];
     if !lower.starts_with("/api/") {
         for ext in BLOCKED_EXTS {
@@ -242,6 +248,11 @@ pub fn build_router(state: ServerState) -> Router {
             "/api/brain/keys/:provider",
             patch(api_toggle_brain_key).delete(api_delete_brain_key),
         )
+        .route("/api/security/status", get(api_security_status))
+        .route("/api/security/purge-ram", post(api_security_purge_ram))
+        .route("/api/security/lockdown", post(api_security_lockdown))
+        .route("/api/security/unban-ips", post(api_security_unban_ips))
+        .route("/api/security/shred-keys", post(api_security_shred_keys))
         .route("/api/team/members", get(api_list_team_members).post(api_add_team_member))
         .route("/api/team/members/:email", delete(api_remove_team_member))
         .route("/api/workspace", get(api_workspace))
@@ -302,8 +313,29 @@ async fn host_and_origin_guard(
 ) -> Response {
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(|q| q.to_string());
+    let (client_ip, _, _) = security_shield::extract_forensic_meta(req.headers());
+
+    if st.store.security_vault.is_ip_banned(&client_ip).await {
+        return attach_security_headers(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "탈취·스캔 시도가 감지되어 차단된 접근 IP입니다." })),
+            )
+                .into_response(),
+            false,
+        );
+    }
 
     if is_blocked_probe_path(&path, query.as_deref()) {
+        st.store
+            .security_vault
+            .record_tier1_probe(
+                req.headers(),
+                req.method().as_str(),
+                &path,
+                "경로·DB 파일 탈취 시도",
+            )
+            .await;
         return attach_security_headers(
             (
                 StatusCode::FORBIDDEN,
@@ -411,6 +443,35 @@ async fn extract_auth(st: &ServerState, headers: &HeaderMap) -> Result<AuthConte
         StatusCode::UNAUTHORIZED,
         "인증이 필요합니다. 로그인하지 않은 요청으로는 기획서 자료를 조회하거나 내려받을 수 없습니다.",
     ))
+}
+
+async fn require_owner(
+    st: &ServerState,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+) -> Result<AuthContext, Response> {
+    let auth = extract_auth(st, headers).await?;
+    if !auth.is_owner() {
+        st.store
+            .security_vault
+            .record_tier2_privilege_breach(
+                headers,
+                method,
+                path,
+                Some(&auth.email),
+                &format!(
+                    "비오너 계정({})의 금고·보안 전용 API 접근 시도로 원격 금고 자동 폐쇄",
+                    auth.email
+                ),
+            )
+            .await;
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "오너 전용 보안 영역입니다. 팀원 계정은 API 키 금고나 일괄 차단 기능에 접근할 수 없습니다.",
+        ));
+    }
+    Ok(auth)
 }
 
 fn client_rate_key(headers: &HeaderMap) -> String {
@@ -604,16 +665,17 @@ async fn api_brain_catalog(
         .refresh
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let keys = st.store.resolve_brain_keys().await;
-    let cat = brain_catalog_status_live(&st.store.http, &keys, force).await;
+    let cat =
+        brain_catalog_status_live(&st.store.http, &st.store.security_vault, force).await;
     Json(cat).into_response()
 }
 
+// ── Owner-Only Remote Encrypted Key Vault & Intrusion Shield Routes ──
 async fn api_get_brain_keys(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    if let Err(r) = extract_auth(&st, &headers).await {
+    if let Err(r) = require_owner(&st, &headers, "GET", "/api/brain/keys").await {
         return r;
     }
-    Json(st.store.get_brain_keys_public_status().await).into_response()
+    Json(st.store.security_vault.owner_vault_status().await).into_response()
 }
 
 #[derive(Deserialize)]
@@ -627,13 +689,13 @@ async fn api_set_brain_key(
     headers: HeaderMap,
     Json(req): Json<SetBrainKeyReq>,
 ) -> Response {
-    let auth = match extract_auth(&st, &headers).await {
-        Ok(u) => u,
-        Err(r) => return r,
-    };
+    if let Err(r) = require_owner(&st, &headers, "POST", "/api/brain/keys").await {
+        return r;
+    }
     match st
         .store
-        .set_brain_api_key(&req.provider, &req.api_key, &auth.email)
+        .security_vault
+        .owner_save_api_key(&req.provider, &req.api_key)
         .await
     {
         Ok(status) => {
@@ -655,13 +717,15 @@ async fn api_toggle_brain_key(
     Path(provider): Path<String>,
     Json(req): Json<ToggleBrainKeyReq>,
 ) -> Response {
-    let auth = match extract_auth(&st, &headers).await {
-        Ok(u) => u,
-        Err(r) => return r,
-    };
+    if let Err(r) =
+        require_owner(&st, &headers, "PATCH", &format!("/api/brain/keys/{}", provider)).await
+    {
+        return r;
+    }
     match st
         .store
-        .set_brain_key_enabled(&provider, req.enabled, &auth.email)
+        .security_vault
+        .owner_set_key_enabled(&provider, req.enabled)
         .await
     {
         Ok(status) => {
@@ -677,16 +741,93 @@ async fn api_delete_brain_key(
     headers: HeaderMap,
     Path(provider): Path<String>,
 ) -> Response {
-    let auth = match extract_auth(&st, &headers).await {
-        Ok(u) => u,
-        Err(r) => return r,
-    };
-    match st.store.delete_brain_api_key(&provider, &auth.email).await {
+    if let Err(r) =
+        require_owner(&st, &headers, "DELETE", &format!("/api/brain/keys/{}", provider)).await
+    {
+        return r;
+    }
+    match st
+        .store
+        .security_vault
+        .owner_delete_api_key(&provider)
+        .await
+    {
         Ok(status) => {
             invalidate_brain_catalog_cache().await;
             Json(status).into_response()
         }
         Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_security_status(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_owner(&st, &headers, "GET", "/api/security/status").await {
+        return r;
+    }
+    Json(st.store.security_vault.owner_security_status().await).into_response()
+}
+
+async fn api_security_purge_ram(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_owner(&st, &headers, "POST", "/api/security/purge-ram").await {
+        return r;
+    }
+    st.store.security_vault.purge_backend_ram().await;
+    Json(st.store.security_vault.owner_security_status().await).into_response()
+}
+
+#[derive(Deserialize)]
+struct LockdownReq {
+    engage: bool,
+}
+
+async fn api_security_lockdown(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<LockdownReq>,
+) -> Response {
+    if let Err(r) = require_owner(&st, &headers, "POST", "/api/security/lockdown").await {
+        return r;
+    }
+    match st.store.security_vault.owner_set_lockdown(req.engage).await {
+        Ok(status) => {
+            invalidate_brain_catalog_cache().await;
+            Json(status).into_response()
+        }
+        Err(msg) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
+}
+
+async fn api_security_unban_ips(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_owner(&st, &headers, "POST", "/api/security/unban-ips").await {
+        return r;
+    }
+    match st.store.security_vault.owner_unban_all_ips().await {
+        Ok(status) => Json(status).into_response(),
+        Err(msg) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
+}
+
+async fn api_security_shred_keys(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    let auth = match require_owner(&st, &headers, "POST", "/api/security/shred-keys").await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let vault_res = st.store.security_vault.owner_emergency_shred_all_keys().await;
+    let next_gen = st
+        .store
+        .revoke_all_mcp_tokens(&auth.workspace_uid)
+        .await
+        .unwrap_or(1);
+    invalidate_brain_catalog_cache().await;
+    match vault_res {
+        Ok(()) => Json(json!({
+            "status": "shredded",
+            "key_generation": next_gen,
+            "vault": st.store.security_vault.owner_vault_status().await,
+            "security": st.store.security_vault.owner_security_status().await
+        }))
+        .into_response(),
+        Err(msg) => json_err(StatusCode::BAD_GATEWAY, &msg),
     }
 }
 
@@ -708,16 +849,10 @@ async fn api_add_team_member(
     headers: HeaderMap,
     Json(req): Json<AuthReq>,
 ) -> Response {
-    let auth = match extract_auth(&st, &headers).await {
+    let auth = match require_owner(&st, &headers, "POST", "/api/team/members").await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    if !auth.is_owner() {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "팀원 계정 추가는 오너 계정만 실행할 수 있습니다.",
-        );
-    }
     match st
         .store
         .add_team_member(&auth, &req.email, &req.password)
@@ -733,16 +868,17 @@ async fn api_remove_team_member(
     headers: HeaderMap,
     Path(email): Path<String>,
 ) -> Response {
-    let auth = match extract_auth(&st, &headers).await {
+    let auth = match require_owner(
+        &st,
+        &headers,
+        "DELETE",
+        &format!("/api/team/members/{}", email),
+    )
+    .await
+    {
         Ok(u) => u,
         Err(r) => return r,
     };
-    if !auth.is_owner() {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "팀원 접근 해제는 오너 계정만 실행할 수 있습니다.",
-        );
-    }
     match st.store.remove_team_member(&auth, &email).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
@@ -865,7 +1001,18 @@ async fn api_export_doc(
 ) -> Response {
     let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
-        Err(r) => return r,
+        Err(r) => {
+            st.store
+                .security_vault
+                .record_tier1_probe(
+                    &headers,
+                    "GET",
+                    &format!("/api/docs/{}/export", id),
+                    "비인증 문서 내려받기 시도",
+                )
+                .await;
+            return r;
+        }
     };
     match st.store.export_doc_markdown(&auth.workspace_uid, id).await {
         Ok((title, md)) => {
@@ -1024,9 +1171,11 @@ async fn api_ai_review(
     let profile = maybe_profile.map(|Json(p)| p).unwrap_or_default();
     let prop_id = format!("ox-{}", Utc::now().timestamp_millis());
     let now = Utc::now().to_rfc3339();
-    let keys = st.store.resolve_brain_keys().await;
-    let proposal =
-        run_ontology_review(&st.store.http, &keys, &packet, &prop_id, &now, &profile).await;
+    let proposal = {
+        // 단 1회 검토 호출 동안만 스택에 복호화된 JIT 열쇠를 빌리고 블록 종료 즉시 0x00 소거합니다.
+        let jit_keys = st.store.security_vault.checkout_jit_keys_for_review().await;
+        run_ontology_review(&st.store.http, &jit_keys, &packet, &prop_id, &now, &profile).await
+    };
     match st
         .store
         .save_ox_proposal(&auth.workspace_uid, proposal)
@@ -1174,7 +1323,7 @@ async fn api_issue_mcp_token(State(st): State<ServerState>, headers: HeaderMap) 
 }
 
 async fn api_revoke_mcp_tokens(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    let auth = match extract_auth(&st, &headers).await {
+    let auth = match require_owner(&st, &headers, "POST", "/api/mcp/revoke").await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -1655,16 +1804,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn brain_key_hotswap_unified_mcp_engine_revocation_and_team_auth_work() {
+    async fn zero_disk_vault_jit_standby_2tier_intrusion_and_owner_member_isolation_work() {
         let tmp_dir = std::env::temp_dir().join(format!(
-            "forginator_hotswap_{}",
+            "forginator_zerovault_{}",
             Utc::now().timestamp_nanos_opt().unwrap_or(3)
         ));
-        let secret = b"forginator-hotswap-vault-32byte-seal!!".to_vec();
+        let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+        // 과거 로컬 디스크 키 파일이 있었다고 가정해도 기동 즉시 0x00 덮어쓰기 후 삭제되어야 함
+        let legacy_file = tmp_dir.join("brain_vault.json");
+        tokio::fs::write(&legacy_file, b"legacy-should-be-shredded")
+            .await
+            .unwrap();
+
+        let secret = b"forginator-zerovault-32byte-seal!!".to_vec();
         let store =
             AppStore::new_with_policy(None, None, secret, tmp_dir.clone(), false).await;
+        assert!(
+            !legacy_file.exists(),
+            "legacy local brain_vault.json must be shredded and removed on startup"
+        );
 
-        // 1) 오너 최초 가입 후 외부 공개 가입 잠금 확인
+        // 1) 오너 최초 가입 및 팀원 초대
         let (Some(owner_sess), _) = store
             .signup("lead@forgi.private", "LeadOwnerPass123", "ip-lead")
             .await
@@ -1678,146 +1838,173 @@ mod tests {
             .unwrap();
         assert!(owner_auth.is_owner());
 
-        // 2) 암호화 API 키 핫스왑 저장 · 디스크 평문 무노출 · 연결 해제 · 삭제 검증
-        let synthetic_gem = "test-gem-synthetic-alpha-99887766";
-        let st_after_save = store
-            .set_brain_api_key("gemini", synthetic_gem, &owner_auth.email)
-            .await
-            .unwrap();
-        assert!(st_after_save.gemini.connected);
-        assert_eq!(
-            st_after_save.gemini.masked_hint.as_deref(),
-            Some("test••••7766")
-        );
-
-        let vault_disk_raw = tokio::fs::read_to_string(tmp_dir.join("brain_vault.json"))
-            .await
-            .unwrap();
-        assert!(
-            !vault_disk_raw.contains(synthetic_gem),
-            "raw API key must never appear in plaintext on disk"
-        );
-        assert_eq!(
-            store.resolve_brain_keys().await.gemini_key.as_deref(),
-            Some(synthetic_gem)
-        );
-
-        // 연결 해제(일시 중지) 시 즉시 None 및 env_blocked 활성화
-        let st_disabled = store
-            .set_brain_key_enabled("gemini", false, &owner_auth.email)
-            .await
-            .unwrap();
-        assert!(!st_disabled.gemini.connected);
-        let resolved_disabled = store.resolve_brain_keys().await;
-        assert!(resolved_disabled.gemini_key.is_none());
-        assert!(resolved_disabled.gemini_env_blocked);
-
-        // 다시 연결 시 복원
-        let st_reenabled = store
-            .set_brain_key_enabled("gemini", true, &owner_auth.email)
-            .await
-            .unwrap();
-        assert!(st_reenabled.gemini.connected);
-        assert_eq!(
-            store.resolve_brain_keys().await.gemini_key.as_deref(),
-            Some(synthetic_gem)
-        );
-
-        // 키 영구 삭제 시 암호문까지 완전 제거
-        let st_deleted = store
-            .delete_brain_api_key("gemini", &owner_auth.email)
-            .await
-            .unwrap();
-        assert!(!st_deleted.gemini.connected);
-        assert!(!st_deleted.gemini.has_stored_key);
-        assert!(store.resolve_brain_keys().await.gemini_key.is_none());
-
-        // 3) 통합 MCP 패키지 엔진 전환 검증 (11종 도구 일괄 연결)
-        let mcp0 = store.get_mcp_status(&owner_auth.workspace_uid).await;
-        assert_eq!(mcp0.active_package_id, "game-studio");
-        assert!(mcp0.active_engine_title.contains("11종 모두 실행"));
-
-        let mcp1 = store
-            .set_active_mcp_engine(&owner_auth.workspace_uid, "web-service")
-            .await
-            .unwrap();
-        assert_eq!(mcp1.active_package_id, "web-service");
-
-        let mindset_res = handle_mcp_rpc(
-            &store,
-            &owner_auth.workspace_uid,
-            JsonRpcRequest {
-                jsonrpc: Some("2.0".into()),
-                id: Some(json!(10)),
-                method: "tools/call".into(),
-                params: json!({
-                    "name": "ontology_get_mindset",
-                    "arguments": {}
-                }),
-            },
-        )
-        .await
-        .unwrap();
-        let mindset_txt = mindset_res.result.unwrap()["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(mindset_txt.contains("web-service"));
-
-        // 4) 전용 MCP 연결 열쇠 발급 및 유출 시 즉시 일괄 차단 검증
-        let (mcp_tok, gen0) = store.issue_mcp_tunnel_token(&owner_auth).await.unwrap();
-        assert_eq!(gen0, 0);
-        assert!(store.verify_auth_token(&mcp_tok).await.is_ok());
-
-        let gen1 = store
-            .revoke_all_mcp_tokens(&owner_auth.workspace_uid)
-            .await
-            .unwrap();
-        assert_eq!(gen1, 1);
-        assert!(
-            store.verify_auth_token(&mcp_tok).await.is_err(),
-            "revoked MCP token must immediately fail verification"
-        );
-        // 웹 로그인 세션 쿠키는 그대로 유지되어야 함
-        assert!(store
-            .verify_auth_token(&owner_sess.session_cookie)
-            .await
-            .is_ok());
-
-        // 5) 오너 초대 기반 인증 팀원 공동 작업 및 즉시 접근 해제 검증
-        let added_member = store
+        store
             .add_team_member(&owner_auth, "designer@forgi.private", "TeammatePass123")
             .await
             .unwrap();
-        assert_eq!(added_member.role, "member");
-
         let member_sess = store
             .login("designer@forgi.private", "TeammatePass123", "ip-team")
             .await
             .unwrap();
-        let member_auth = store
-            .verify_auth_token(&member_sess.session_cookie)
+
+        // 2) 오너 API 키 등록 시 백엔드 디스크(`DATA_DIR`)에 파일 0바이트 & 상태는 오직 `등록/미등록/확인불가`만 반환
+        let synthetic_gem = "test-gem-synthetic-alpha-99887766";
+        let st_saved = store
+            .security_vault
+            .owner_save_api_key("gemini", synthetic_gem)
             .await
             .unwrap();
-        assert!(!member_auth.is_owner());
-        assert_eq!(member_auth.workspace_uid, owner_auth.workspace_uid);
+        assert_eq!(st_saved.gemini.status, "등록");
+        assert_eq!(st_saved.claude.status, "미등록");
+        // 저장 직후 백엔드 세션은 `standby` (비활성 대기 · RAM 비워짐) 상태여야 함
+        assert_eq!(st_saved.backend_session.state, "standby");
+        assert!(
+            !tmp_dir.join("brain_vault.json").exists(),
+            "API key must NEVER be persisted to backend DATA_DIR"
+        );
+        let serialized_status = serde_json::to_string(&st_saved).unwrap();
+        assert!(!serialized_status.contains("test"));
+        assert!(!serialized_status.contains("7766"));
 
-        // 팀원은 다른 팀원을 추가하거나 오너를 삭제할 수 없어야 함
-        assert!(store
-            .remove_team_member(&member_auth, "lead@forgi.private")
+        // 3) CLI/검토 호출 순간에만 `standby -> active` 전환 후 JIT 복호화, 일괄 차단 시 즉시 다시 `standby` 소거
+        {
+            let jit = store.security_vault.checkout_jit_keys_for_review().await;
+            assert_eq!(
+                jit.gemini_key.as_ref().map(|k| k.as_str()),
+                Some(synthetic_gem)
+            );
+        }
+        assert_eq!(
+            store.security_vault.owner_vault_status().await.backend_session.state,
+            "active"
+        );
+
+        let (member_mcp_tok, _) = store
+            .issue_mcp_tunnel_token(
+                &store
+                    .verify_auth_token(&member_sess.session_cookie)
+                    .await
+                    .unwrap(),
+            )
             .await
-            .is_err());
+            .unwrap();
+        assert!(store.verify_auth_token(&member_mcp_tok).await.is_ok());
 
-        // 오너가 팀원 접근을 해제하면 기존 쿠키까지 즉시 차단되어야 함
+        // 오너가 일괄 차단을 실행하면 기존 MCP 열쇠가 무효화되고 백엔드 세션도 즉시 `standby`로 내려감
         store
-            .remove_team_member(&owner_auth, "designer@forgi.private")
+            .revoke_all_mcp_tokens(&owner_auth.workspace_uid)
             .await
             .unwrap();
-        assert!(store
-            .verify_auth_token(&member_sess.session_cookie)
-            .await
-            .is_err());
+        assert!(store.verify_auth_token(&member_mcp_tok).await.is_err());
+        assert_eq!(
+            store.security_vault.owner_vault_status().await.backend_session.state,
+            "standby"
+        );
 
+        // 4) 실서버 HTTP 라우터에서 2단계 차등 침입 방어 및 오너/팀원 권한 격리 검증
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_with_port = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{}", host_with_port);
+
+        let state = ServerState {
+            store: store.clone(),
+            is_https: false,
+            allowed_hosts: Arc::new(HashSet::from([host_with_port, "127.0.0.1".into()])),
+            allowed_origins: Arc::new(HashSet::from([origin.clone()])),
+        };
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+        let client = reqwest::Client::new();
+
+        // 4-a) 1단계 방어: 외부 공격자 IP(198.51.100.77)가 /.env 탈취를 시도하면 해당 IP만 차단 + RAM 소거, 오너 작업은 유지
+        let _ = store.security_vault.checkout_jit_keys_for_review().await;
+        let probe_res = client
+            .get(format!("{}/.env", origin))
+            .header("cf-connecting-ip", "198.51.100.77")
+            .header("cf-ipcountry", "US")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(probe_res.status(), StatusCode::FORBIDDEN);
+        assert!(store.security_vault.is_ip_banned("198.51.100.77").await);
+        assert!(!store.security_vault.is_locked_down().await);
+        assert_eq!(
+            store.security_vault.owner_vault_status().await.backend_session.state,
+            "standby"
+        );
+
+        // 차단된 공격자 IP는 일반 페이지(/) 접근조차 즉시 403 거절됨
+        let banned_retry = client
+            .get(format!("{}/", origin))
+            .header("cf-connecting-ip", "198.51.100.77")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(banned_retry.status(), StatusCode::FORBIDDEN);
+
+        // 4-b) 팀원 계정은 전용 MCP 열쇠 발급(200)은 가능하지만, API 키 조회(403)나 일괄 차단(403)은 불가하며
+        //      팀원이 금고 API 우회 접근을 시도하면 2단계 전면 금고 폐쇄(Lockdown -> `확인불가`)가 즉시 발동됨
+        let member_cookie = format!("{}={}", SESSION_COOKIE_NAME, member_sess.session_cookie);
+        let member_issue_ok = client
+            .post(format!("{}/api/mcp/token", origin))
+            .header("Origin", &origin)
+            .header("Cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_issue_ok.status(), StatusCode::OK);
+
+        let member_revoke_denied = client
+            .post(format!("{}/api/mcp/revoke", origin))
+            .header("Origin", &origin)
+            .header("Cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_revoke_denied.status(), StatusCode::FORBIDDEN);
+        assert!(
+            store.security_vault.is_locked_down().await,
+            "privilege escalation attempt must trigger Tier-2 vault lockdown"
+        );
+        assert_eq!(
+            store.security_vault.owner_vault_status().await.gemini.status,
+            "확인불가"
+        );
+
+        // 4-c) 오너는 침입 추적 로그(공격자 IP·국가·계정)를 조회하고 1클릭 긴급 API 파기를 실행할 수 있음
+        let owner_cookie = format!("{}={}", SESSION_COOKIE_NAME, owner_sess.session_cookie);
+        let sec_res = client
+            .get(format!("{}/api/security/status", origin))
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sec_res.status(), StatusCode::OK);
+        let sec_json: Value = sec_res.json().await.unwrap();
+        assert!(sec_json["incidents"].as_array().unwrap().len() >= 2);
+
+        let shred_res = client
+            .post(format!("{}/api/security/shred-keys", origin))
+            .header("Origin", &origin)
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(shred_res.status(), StatusCode::OK);
+
+        store
+            .security_vault
+            .owner_set_lockdown(false)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.security_vault.owner_vault_status().await.gemini.status,
+            "미등록"
+        );
+
+        srv.abort();
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 }

@@ -281,12 +281,21 @@ pub fn render_index_html() -> &'static str {
           <div id="mcp-engine-list" class="engine-list"></div>
         </div>
 
-        <!-- B. 서버 두뇌 API 키 관리 (유출 시 즉시 연결 해제 · 삭제 · 재발급 교체) -->
-        <div class="mcp-block">
+        <!-- B. 오너 전용: 원격 격리 금고 API 키 관리 (팀원 계정에는 영역 자체가 비노출 · 백엔드 디스크 0바이트) -->
+        <div id="owner-key-vault-block" class="mcp-block" hidden>
           <div class="mcp-block-head">
-            <h3>서버 두뇌 API 키 관리</h3>
-            <p class="hint">입력한 키는 서버 내부에 암호화되어 저장되며 브라우저로 다시 내려오지 않습니다. 연결 해제나 삭제를 누르면 서버 환경변수 키까지 즉시 차단됩니다.</p>
+            <h3>원격 격리 두뇌 API 키 관리 (오너 전용)</h3>
+            <p class="hint">입력한 키는 원격 암호화 금고로 바로 전송되며 이 백엔드 디스크에는 남지 않습니다. 호출 순간에만 메모리에 복호화한 뒤 0초 즉시 소거되며, 상태는 등록 · 미등록 · 확인불가로만 표시됩니다.</p>
           </div>
+
+          <div class="vault-session-bar">
+            <div>
+              <strong id="vault-session-state">비활성 대기 (백엔드 메모리 비워짐)</strong>
+              <span id="vault-storage-policy" class="hint mono vault-policy-sub">백엔드 디스크 0바이트 · 30분 무활동 시 세션 자동 대기</span>
+            </div>
+            <button type="button" id="purge-ram-btn">백엔드 메모리 즉시 비우기</button>
+          </div>
+
           <div class="key-vault-grid">
             <div class="key-card">
               <div class="key-card-top">
@@ -294,12 +303,12 @@ pub fn render_index_html() -> &'static str {
                   <strong>Gemini 두뇌 API 키</strong>
                   <span class="key-models-sub">Gemini 4 Carbon · Neon · Argon · Hydrogen</span>
                 </div>
-                <span id="gem-key-badge" class="tag pending">확인 중</span>
+                <span id="gem-key-badge" class="tag pending">확인불가</span>
               </div>
-              <p id="gem-key-meta" class="hint mono key-meta-line">등록 상태를 불러오는 중입니다</p>
-              <input id="gem-key-input" type="password" autocomplete="off" spellcheck="false" aria-label="새 Gemini API 키 입력" placeholder="새 Gemini API 키 입력 또는 재발급 키 교체">
+              <p class="hint key-meta-line">원격 금고 격리 보관 · 키 문자열 비노출</p>
+              <input id="gem-key-input" type="password" autocomplete="off" spellcheck="false" aria-label="새 Gemini API 키 입력" placeholder="새 Gemini API 키 입력 또는 재발급 키 등록">
               <div class="key-actions">
-                <button type="button" id="gem-key-save" class="btn-primary">저장 및 적용</button>
+                <button type="button" id="gem-key-save" class="btn-primary">금고로 전송 저장</button>
                 <button type="button" id="gem-key-toggle">연결 해제</button>
                 <button type="button" id="gem-key-delete" class="btn-danger">키 삭제</button>
               </div>
@@ -311,12 +320,12 @@ pub fn render_index_html() -> &'static str {
                   <strong>Claude 두뇌 API 키</strong>
                   <span class="key-models-sub">Claude Fable 5.2 · Opus 5.5 · Sonnet 5.5 · Haiku 5.5</span>
                 </div>
-                <span id="cld-key-badge" class="tag pending">확인 중</span>
+                <span id="cld-key-badge" class="tag pending">확인불가</span>
               </div>
-              <p id="cld-key-meta" class="hint mono key-meta-line">등록 상태를 불러오는 중입니다</p>
-              <input id="cld-key-input" type="password" autocomplete="off" spellcheck="false" aria-label="새 Claude API 키 입력" placeholder="새 Claude API 키 입력 또는 재발급 키 교체">
+              <p class="hint key-meta-line">원격 금고 격리 보관 · 키 문자열 비노출</p>
+              <input id="cld-key-input" type="password" autocomplete="off" spellcheck="false" aria-label="새 Claude API 키 입력" placeholder="새 Claude API 키 입력 또는 재발급 키 등록">
               <div class="key-actions">
-                <button type="button" id="cld-key-save" class="btn-primary">저장 및 적용</button>
+                <button type="button" id="cld-key-save" class="btn-primary">금고로 전송 저장</button>
                 <button type="button" id="cld-key-toggle">연결 해제</button>
                 <button type="button" id="cld-key-delete" class="btn-danger">키 삭제</button>
               </div>
@@ -324,16 +333,16 @@ pub fn render_index_html() -> &'static str {
           </div>
         </div>
 
-        <!-- C. 외부 CLI · 모바일 커넥터 연결 열쇠 및 일괄 차단 -->
+        <!-- C. 외부 CLI · 모바일 커넥터 연결 열쇠 (발급은 공통 · 일괄 차단은 오너 전용) -->
         <div class="mcp-block">
           <div class="mcp-block-head">
             <h3>외부 CLI · 내 PC 워커 연결 열쇠</h3>
-            <p class="hint">폰이나 외부 PC의 CLI에서 브라우저 쿠키·캡차 없이 전용 열쇠 하나로 <code>/mcp</code> 주소에 접속합니다. 열쇠가 노출되면 일괄 차단으로 기존 열쇠를 즉시 무효화합니다.</p>
+            <p class="hint">폰이나 외부 PC의 CLI에서 브라우저 쿠키·캡차 없이 전용 열쇠 하나로 <code>/mcp</code> 주소에 접속합니다.</p>
           </div>
           <div class="row-actions">
             <button type="button" id="issue-mcp-token" class="btn-primary">전용 MCP 열쇠 발급</button>
-            <button type="button" id="revoke-mcp-tokens" class="btn-danger">기존 발급 열쇠 일괄 차단</button>
-            <span id="mcp-gen-label" class="mono hint mcp-gen-inline">활성 열쇠 세대 #0</span>
+            <button type="button" id="revoke-mcp-tokens" class="btn-danger" hidden>기존 발급 열쇠 일괄 차단</button>
+            <span id="mcp-gen-label" class="mono hint mcp-gen-inline" hidden>활성 열쇠 세대 #0</span>
           </div>
 
           <div id="mcp-token-panel" class="mcp-token-panel" hidden>
@@ -351,19 +360,34 @@ pub fn render_index_html() -> &'static str {
           </div>
         </div>
 
-        <!-- D. 폐쇄형 저장소 인증 팀원 관리 (나와 인증된 팀원만 접근) -->
+        <!-- D. 오너 전용: 데이터 탈취 감시 · IP 추적 로그 및 긴급 API 파기 -->
+        <div id="owner-security-block" class="mcp-block" hidden>
+          <div class="mcp-block-head">
+            <h3>데이터 탈취 감시 · IP 추적 로그 및 긴급 파기 (오너 전용)</h3>
+            <p class="hint">비인가 파일 탐색(<code>/.env</code>, <code>/data</code> 등)은 공격 IP를 자동 차단하고 백엔드 메모리를 비우며, 권한 우회나 다중 IP 집중 공격 시 원격 금고를 전면 폐쇄합니다.</p>
+          </div>
+          <div class="row-actions security-toolbar">
+            <button type="button" id="shred-all-keys-btn" class="btn-danger">기존 API 키 전체 즉시 파기 + 열쇠 차단</button>
+            <button type="button" id="toggle-lockdown-btn">금고 긴급 잠금</button>
+            <button type="button" id="unban-ips-btn" hidden>차단 IP 해제</button>
+            <span id="banned-ip-summary" class="mono hint mcp-gen-inline">차단된 공격 IP 0곳</span>
+          </div>
+          <ul id="security-incident-list" class="incident-list"></ul>
+        </div>
+
+        <!-- E. 폐쇄형 저장소 인증 팀원 관리 (오너만 추가·해제) -->
         <div class="mcp-block">
           <div class="mcp-block-head">
             <h3>인증된 팀원 계정 관리</h3>
-            <p class="hint">외부 공개 가입은 잠겨 있으며, 오너가 등록한 팀원만 같은 기획서 저장소와 두뇌·MCP 엔진을 함께 사용합니다.</p>
+            <p class="hint">외부 공개 가입은 잠겨 있으며, 인증된 팀원은 기획서 작업과 AI 검토만 함께 쓰고 서버 API 키 금고나 일괄 차단에는 접근할 수 없습니다.</p>
           </div>
           <ul id="team-member-list" class="team-list"></ul>
-          <form id="add-team-form" class="team-add-form">
+          <form id="add-team-form" class="team-add-form" hidden>
             <input id="team-email" type="email" inputmode="email" autocomplete="off" aria-label="추가할 팀원 이메일" placeholder="추가할 팀원 이메일" required>
             <input id="team-password" type="password" autocomplete="new-password" minlength="8" aria-label="팀원 초기 비밀번호" placeholder="초기 비밀번호 (8자 이상)" required>
             <button type="submit" class="btn-primary">인증 팀원 추가</button>
           </form>
-          <p id="team-member-only-note" class="hint" hidden>팀원 추가 및 접근 해제는 오너 계정에서만 변경할 수 있습니다.</p>
+          <p id="team-member-only-note" class="hint" hidden>현재 팀원 권한으로 접속 중입니다. 기획서 작성·검토와 본인 전용 MCP 열쇠 발급을 사용할 수 있습니다.</p>
         </div>
       </section>
     </div>

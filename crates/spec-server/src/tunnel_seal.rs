@@ -187,7 +187,37 @@ pub fn open_vault_secret(sealed: &str, master_secret: &[u8]) -> Result<String, S
     String::from_utf8(plain).map_err(|_| "암호화 키 UTF-8 복원 실패".to_string())
 }
 
-/// 브라우저에는 절대 원본 API 키를 내려보내지 않고 앞 4글자와 뒤 4글자만 마스킹해 표시합니다.
+/// 메모리 덤프 공격에 대비해 사용이 끝난 평문 API 키 바이트를 컴파일러가 최적화로 생략하지 못하도록
+/// volatile 쓰기로 즉시 0x00 덮어쓰기(Zeroize)한 뒤 해제하는 단발성 메모리 보호 래퍼입니다.
+pub struct ZeroizingKey {
+    buf: Vec<u8>,
+}
+
+impl ZeroizingKey {
+    pub fn new(s: String) -> Self {
+        Self {
+            buf: s.into_bytes(),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf).unwrap_or("")
+    }
+}
+
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        for b in self.buf.iter_mut() {
+            unsafe {
+                std::ptr::write_volatile(b, 0u8);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 오너에게도 마스킹된 키 조각조차 노출하지 않기 위해 `mask_key_hint`는 외부 응답에 사용하지 않습니다.
+#[allow(dead_code)]
 pub fn mask_key_hint(raw: &str) -> String {
     let trimmed = raw.trim();
     let chars: Vec<char> = trimmed.chars().collect();

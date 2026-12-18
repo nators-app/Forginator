@@ -26,8 +26,9 @@
 
 ### 핵심 구조 5가지
 - **교체 가능한 도메인 기획 패키지 (`SpecPackage`):** 게임 기획 패키지, 웹·앱 서비스 패키지, 일반 사업·프로젝트 패키지를 즉시 전환할 수 있고, 다른 분야의 양식과 기준표를 `.json` 패키지로 등록하면 화면 양식과 AI 검토 기준이 함께 바뀐다.
-- **폐쇄형 인증 잠금 · 인증 팀원 초대 · 경로 다운로드 원천 차단:** 기본 데모 계정을 두지 않으며, 설치 후 첫 오너 계정이 등록되는 즉시 외부 임의 가입(`/api/auth/signup`)이 `403`으로 자동 잠금된다. 오너가 웹에서 직접 추가한 인증 팀원만 같은 저장소를 함께 쓸 수 있으며, `/.env`, `/.git`, `/data`, `*.exe`, `*.toml` 등 서버 파일 탐색 요청은 인증 전 미들웨어에서 차단된다.
-- **버전 업데이트 없는 서버 API 키 실시간 교체 · 차단:** `두뇌 · MCP 연결` 탭에서 Gemini·Claude API 키를 입력하면 서버 마스터 서명 키로 암호화(`bvk_`)되어 저장되고 브라우저로는 마스킹 힌트(`앞4자••••뒤4자`)만 내려온다. 키 유출이 의심될 때 웹에서 `연결 해제`나 `키 삭제`를 누르면 서버 재배포 없이 기존 환경변수 키까지 즉시 차단하고 새 재발급 키로 바로 교체할 수 있다.
+- **폐쇄형 오너·팀원 최소권한 분리:** 기본 데모 계정을 두지 않으며 설치 후 첫 오너 등록 즉시 외부 임의 가입(`/api/auth/signup`)이 `403`으로 잠긴다. 오너가 초대한 팀원은 기획서 작업·AI 검토·본인용 `전용 MCP 열쇠 발급`만 쓸 수 있고, API 키 금고 화면·일괄 차단·침입 로그는 팀원 화면에 아예 노출되지 않으며 우회 호출 시 `403`과 함께 금고가 즉시 자동 잠금된다.
+- **백엔드 디스크 0바이트 · Supabase 원격 암호화 금고 & JIT 즉시 소거:** 오너가 웹에서 등록한 Gemini·Claude API 키는 서버 서명 키로 암호화(`bvk_`)되어 외부 격리 금고(`forginator_key_vault`)로 직송되며 백엔드 디스크(`DATA_DIR`)에는 남지 않는다. 화면에도 키 힌트 없이 **`등록 / 미등록 / 확인불가`**만 표시되며, 검토 호출 순간에만 메모리에 복호화한 뒤 0초 즉시 덮어써 소거(`Zeroize`)하고 30분 무활동 시 세션 캐시까지 비활성 대기로 내려간다.
+- **2단계 차등 침입 방어 · IP 추적 로그 · 1클릭 긴급 API 파기:** `/.env`, `/data`, `/.aws`, 비인증 `/export` 등 탈취 탐색이 포착되면 1단계로 공격자 IP를 자동 차단(`403`)하고 백엔드 RAM을 즉시 비운 채 별도 보안 로그에 IP·국가·경로를 기록한다. 권한 우회나 다중 IP 집중 공격 시에는 2단계 전면 금고 폐쇄(`Lockdown`)가 발동되며, 오너는 로그를 확인하고 1클릭으로 기존 API 키 영구 파기 및 모든 MCP 열쇠 차단을 실행할 수 있다.
 - **Gemini 4 · Claude 5.5/Fable 3단 두뇌 선택기 (CLI & API 실시간 모델 동기화):**
   - **대분류:** `Gemini` (AGY · Gemini CLI · API) 또는 `Claude` (Claude CLI · API)
   - **중분류:** 최신 세대 세부 모델 (`Gemini 4 Carbon / Neon / Argon / Hydrogen` · `Gemini Helium` · `Gemini 3.5 Flash` 및 `Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5 / Haiku 5.5 / OpusPlan`, 서버 API 키 등록 시 실시간 신규 모델 자동 병합)
@@ -49,7 +50,9 @@ cargo build --release -p spec-wasm --target wasm32-unknown-unknown
 cargo run --release -p spec-server
 ```
 
-브라우저에서 `http://localhost:3000`을 열고 첫 오너 이메일과 비밀번호(8자 이상)를 등록하면 즉시 외부 가입이 잠긴 본인 전용 저장소가 열린다. 운영 서버에 Gemini·Claude CLI 및 API 키를 격리 등록하는 절차는 [docs/AWS_BRAIN_CLI_SETUP.md](docs/AWS_BRAIN_CLI_SETUP.md)를 따른다.
+브라우저에서 `http://localhost:3000`을 열고 첫 오너 이메일과 비밀번호(8자 이상)를 등록하면 즉시 외부 가입이 잠긴 본인 전용 저장소가 열린다.
+
+이 저장소는 공개 오픈소스 설계도 형태로 제공되어 코드 안에 어떤 개인 AWS 계정·서버 비밀키도 들어 있지 않으므로, **누구나 저장소를 복제해 본인의 개인 AWS(EC2·Lightsail), VPS, 사내 서버 또는 로컬 PC와 본인 Supabase 금고([docs/SUPABASE_VAULT_SCHEMA.sql](docs/SUPABASE_VAULT_SCHEMA.sql))에 등록해 독립된 개인 폐쇄형 기획서 MCP로 운영**할 수 있다. 상세 서버 등록 절차는 [docs/AWS_BRAIN_CLI_SETUP.md](docs/AWS_BRAIN_CLI_SETUP.md)를 따른다.
 
 ### 단계별 작동 화면
 
@@ -98,7 +101,8 @@ Forginator/
 │   ├── spec-wasm/                 # 브라우저 실시간 토큰·구역 분석 순정 Rust WASM 모듈
 │   └── spec-server/               # Axum 서버, 경로 차단 가드, Gemini/Claude CLI·API 두뇌, /mcp
 ├── docs/
-│   ├── AWS_BRAIN_CLI_SETUP.md     # 서버 외부 키 격리 및 Gemini · Claude CLI/API 등록 절차
+│   ├── AWS_BRAIN_CLI_SETUP.md     # 개인 AWS · 원격 격리 금고 및 Gemini · Claude CLI/API 등록 절차
+│   ├── SUPABASE_VAULT_SCHEMA.sql  # 백엔드 디스크 무저장용 Supabase 암호화 금고 테이블 스키마
 │   ├── ROADMAP_RESEARCH.md        # 진입 장벽 해소·상용 확장 4대 대안 및 6대 기술 고도화 연구
 │   ├── AWS_DEPLOY_FORGI.md        # forgi.nators.app 배포 인계 안내
 │   ├── ORTHOGONAL_ASSET_RECIPES.md# 직교 타일 에셋 10종 구조 프롬프트 규격

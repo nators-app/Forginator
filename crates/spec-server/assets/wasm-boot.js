@@ -67,8 +67,9 @@
     selectedTemplate: null,
     brainCatalog: DEFAULT_BRAIN_CATALOG,
     brainKeys: null,
+    securityStatus: null,
     mcpStatus: null,
-    teamData: { is_owner: true, members: [] },
+    teamData: { is_owner: false, members: [] },
     brainChoice: {
       family: localStorage.getItem('forgi-brain-family') || 'gemini',
       geminiModel: localStorage.getItem('forgi-model-gemini-v4') || 'gemini-4-neon',
@@ -659,17 +660,24 @@
     }
   }
 
-  // ── Brain Key Vault · Unified MCP Engine · Team Management ────
+  // ── Remote Key Vault · Unified MCP Engine · Security Shield ──
+  function isCurrentUserOwner() {
+    return state.me?.role === 'owner' || Boolean(state.teamData?.is_owner);
+  }
+
   async function refreshMcpControlPlane() {
     try {
-      const [keys, mcp, team] = await Promise.all([
-        api('/api/brain/keys'),
+      const ownerRole = state.me?.role === 'owner';
+      const [mcp, team, keys, sec] = await Promise.all([
         api('/api/mcp/status'),
         api('/api/team/members'),
+        ownerRole ? api('/api/brain/keys').catch(() => null) : Promise.resolve(null),
+        ownerRole ? api('/api/security/status').catch(() => null) : Promise.resolve(null),
       ]);
-      state.brainKeys = keys;
       state.mcpStatus = mcp;
-      state.teamData = team || { is_owner: false, members: [] };
+      state.teamData = team || { is_owner: ownerRole, members: [] };
+      state.brainKeys = ownerRole ? keys : null;
+      state.securityStatus = ownerRole ? sec : null;
       renderMcpPane();
     } catch (err) {
       notify(err.message, true);
@@ -678,23 +686,23 @@
 
   function renderProviderKeyCard(prefix, info) {
     const badge = $(`#${prefix}-key-badge`);
-    const meta = $(`#${prefix}-key-meta`);
     const toggleBtn = $(`#${prefix}-key-toggle`);
     const deleteBtn = $(`#${prefix}-key-delete`);
-    if (!badge || !meta || !toggleBtn || !deleteBtn || !info) return;
+    if (!badge || !toggleBtn || !deleteBtn || !info) return;
 
-    badge.textContent = info.connected ? '적용됨 (연결됨)' : info.source_label;
-    badge.className = info.connected ? 'tag' : 'tag pending';
+    // 오직 등록 / 미등록 / 확인불가 3상태만 표시하며 키 힌트는 일절 노출하지 않습니다.
+    badge.textContent = info.status;
+    badge.className = info.status === '등록'
+      ? 'tag'
+      : info.status === '확인불가'
+      ? 'tag danger'
+      : 'tag pending';
 
-    const hintPart = info.masked_hint ? `마스킹 키: ${info.masked_hint}` : '저장된 키 없음';
-    const actorPart = info.updated_by ? ` · 최근 변경: ${info.updated_by}` : '';
-    meta.textContent = `${info.source_label} · ${hintPart}${actorPart}`;
-
-    if (info.connected) {
+    if (info.can_disconnect) {
       toggleBtn.textContent = '연결 해제';
       toggleBtn.disabled = false;
       toggleBtn.dataset.nextEnabled = 'false';
-    } else if (info.has_stored_key || info.env_fallback_available) {
+    } else if (info.can_reconnect) {
       toggleBtn.textContent = '다시 연결';
       toggleBtn.disabled = false;
       toggleBtn.dataset.nextEnabled = 'true';
@@ -704,13 +712,80 @@
       toggleBtn.dataset.nextEnabled = 'false';
     }
 
-    deleteBtn.disabled = !info.has_stored_key && !info.connected;
+    deleteBtn.disabled = !info.can_delete;
   }
 
   function renderMcpPane() {
-    if (state.brainKeys) {
+    const isOwner = isCurrentUserOwner();
+
+    // 팀원 계정에는 API 키 관리 블록, 일괄 차단 버튼, 침입 로그 블록을 완전히 숨깁니다.
+    const ownerVaultBlock = $('#owner-key-vault-block');
+    const ownerSecBlock = $('#owner-security-block');
+    const revokeBtn = $('#revoke-mcp-tokens');
+    const genLabel = $('#mcp-gen-label');
+
+    if (ownerVaultBlock) ownerVaultBlock.hidden = !isOwner;
+    if (ownerSecBlock) ownerSecBlock.hidden = !isOwner;
+    if (revokeBtn) revokeBtn.hidden = !isOwner;
+    if (genLabel) genLabel.hidden = !isOwner;
+
+    if (isOwner && state.brainKeys) {
       renderProviderKeyCard('gem', state.brainKeys.gemini);
       renderProviderKeyCard('cld', state.brainKeys.claude);
+      const bs = state.brainKeys.backend_session;
+      if (bs) {
+        const stEl = $('#vault-session-state');
+        const polEl = $('#vault-storage-policy');
+        if (stEl) {
+          const remTxt = bs.state === 'active' && bs.remaining_secs > 0
+            ? ` (남은 대기 전환 ${Math.ceil(bs.remaining_secs / 60)}분)`
+            : '';
+          stEl.textContent = `백엔드 세션: ${bs.state_label}${remTxt}`;
+        }
+        if (polEl) polEl.textContent = bs.storage_policy;
+      }
+    }
+
+    if (isOwner && state.securityStatus) {
+      const sec = state.securityStatus;
+      const lockBtn = $('#toggle-lockdown-btn');
+      const unbanBtn = $('#unban-ips-btn');
+      const banSum = $('#banned-ip-summary');
+      const incList = $('#security-incident-list');
+
+      if (lockBtn) {
+        lockBtn.textContent = sec.lockdown_engaged ? '폐쇄 잠금 해제' : '금고 긴급 잠금';
+        lockBtn.className = sec.lockdown_engaged ? 'btn-primary' : '';
+        lockBtn.dataset.engaged = sec.lockdown_engaged ? 'true' : 'false';
+      }
+      if (unbanBtn) {
+        unbanBtn.hidden = sec.banned_ip_count === 0;
+      }
+      if (banSum) {
+        banSum.textContent = sec.lockdown_engaged
+          ? `금고 폐쇄 잠금 중 · 차단된 공격 IP ${sec.banned_ip_count}곳`
+          : `차단된 공격 IP ${sec.banned_ip_count}곳`;
+      }
+      if (incList) {
+        const items = sec.incidents || [];
+        if (!items.length) {
+          incList.innerHTML = '<li class="empty-guide">감지된 데이터 탈취·비인가 탐색 시도가 없습니다.</li>';
+        } else {
+          incList.innerHTML = items.slice(0, 12).map((inc) => `
+            <li class="incident-row tier-${inc.tier}">
+              <div class="incident-meta">
+                <span class="tag ${inc.tier >= 2 ? 'danger' : 'pending'}">${inc.tier >= 2 ? '2단계 금고 폐쇄' : '1단계 IP 차단'}</span>
+                <strong class="mono">${esc(inc.client_ip)}${inc.country ? ` (${esc(inc.country)})` : ''}</strong>
+                <span class="mono">${esc(inc.method)} ${esc(inc.path)}</span>
+                <span>${esc(inc.category)}</span>
+                ${inc.actor_email ? `<span class="mono">계정: ${esc(inc.actor_email)}</span>` : ''}
+                <span class="hint" style="margin:0;">${esc((inc.timestamp || '').replace('T', ' ').slice(0, 19))}</span>
+              </div>
+              <p class="incident-action">${esc(inc.action_taken)}</p>
+            </li>
+          `).join('');
+        }
+      }
     }
 
     const mcp = state.mcpStatus;
@@ -721,8 +796,7 @@
           ? `/mcp 연결됨 · ${mcp.active_engine_title}`
           : '/mcp 점검 필요';
       }
-      const genLabel = $('#mcp-gen-label');
-      if (genLabel) {
+      if (genLabel && isOwner) {
         genLabel.textContent = `활성 열쇠 세대 #${mcp.key_generation}`;
       }
 
@@ -770,7 +844,6 @@
     const addForm = $('#add-team-form');
     const memberNote = $('#team-member-only-note');
     if (teamList && state.teamData) {
-      const isOwner = Boolean(state.teamData.is_owner);
       if (addForm) addForm.hidden = !isOwner;
       if (memberNote) memberNote.hidden = isOwner;
 
@@ -1055,7 +1128,7 @@
             input.value = '';
             renderMcpPane();
             await syncCatalogAfterKeyChange();
-            notify(`${labelKo} API 키가 암호화 저장되어 서버 재배포 없이 즉시 적용되었습니다.`);
+            notify(`${labelKo} API 키가 원격 암호화 금고로 전송되었으며 이 백엔드 디스크에는 남지 않습니다.`);
           } catch (err) {
             notify(err.message, true);
           } finally {
@@ -1092,7 +1165,7 @@
             if (input) input.value = '';
             renderMcpPane();
             await syncCatalogAfterKeyChange();
-            notify(`${labelKo} API 키가 서버 저장소에서 영구 삭제되었으며 기존 환경변수 키도 차단되었습니다.`);
+            notify(`${labelKo} API 키가 원격 금고와 백엔드 메모리에서 삭제되었습니다.`);
           } catch (err) {
             notify(err.message, true);
           } finally {
@@ -1151,6 +1224,81 @@ forginator local-worker --server "${origin}" --token "${res.token}"`;
           notify(err.message, true);
         } finally {
           revokeMcpBtn.disabled = false;
+        }
+      };
+    }
+
+    const purgeRamBtn = $('#purge-ram-btn');
+    if (purgeRamBtn) {
+      purgeRamBtn.onclick = async () => {
+        purgeRamBtn.disabled = true;
+        try {
+          await api('/api/security/purge-ram', { method: 'POST' });
+          await refreshMcpControlPlane();
+          notify('백엔드 메모리에 적재된 세션 캐시를 즉시 비우고 비활성 대기 상태로 전환했습니다.');
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          purgeRamBtn.disabled = false;
+        }
+      };
+    }
+
+    const shredAllBtn = $('#shred-all-keys-btn');
+    if (shredAllBtn) {
+      shredAllBtn.onclick = async () => {
+        shredAllBtn.disabled = true;
+        try {
+          const res = await api('/api/security/shred-keys', { method: 'POST' });
+          $('#mcp-token-panel').hidden = true;
+          $('#mcp-token-out').textContent = '';
+          $('#mcp-cli-cmd').textContent = '';
+          await refreshMcpControlPlane();
+          await syncCatalogAfterKeyChange();
+          notify(`기존 API 키 전체가 원격 금고와 메모리에서 즉시 파기되었고 모든 MCP 연결 열쇠가 차단되었습니다 (새 세대 #${res.key_generation}).`);
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          shredAllBtn.disabled = false;
+        }
+      };
+    }
+
+    const lockBtn = $('#toggle-lockdown-btn');
+    if (lockBtn) {
+      lockBtn.onclick = async () => {
+        const currentlyEngaged = lockBtn.dataset.engaged === 'true';
+        lockBtn.disabled = true;
+        try {
+          await api('/api/security/lockdown', {
+            method: 'POST',
+            body: JSON.stringify({ engage: !currentlyEngaged }),
+          });
+          await refreshMcpControlPlane();
+          await syncCatalogAfterKeyChange();
+          notify(!currentlyEngaged
+            ? '원격 금고 연결이 긴급 폐쇄 잠금되었으며 백엔드 메모리가 즉시 비워졌습니다.'
+            : '원격 금고 폐쇄 잠금이 해제되었습니다.');
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          lockBtn.disabled = false;
+        }
+      };
+    }
+
+    const unbanBtn = $('#unban-ips-btn');
+    if (unbanBtn) {
+      unbanBtn.onclick = async () => {
+        unbanBtn.disabled = true;
+        try {
+          await api('/api/security/unban-ips', { method: 'POST' });
+          await refreshMcpControlPlane();
+          notify('차단된 공격 IP 목록을 초기화했습니다.');
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          unbanBtn.disabled = false;
         }
       };
     }

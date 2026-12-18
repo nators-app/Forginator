@@ -1,8 +1,6 @@
 use crate::ai_brain::BrainProfileReq;
-use crate::tunnel_seal::{
-    mask_key_hint, open_tunnel_token, open_vault_secret, seal_tunnel_token, seal_vault_secret,
-    AgentTunnelClaims,
-};
+use crate::security_shield::SecurityVaultController;
+use crate::tunnel_seal::{open_tunnel_token, seal_tunnel_token, AgentTunnelClaims};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -55,50 +53,6 @@ pub struct TeamMemberInfo {
     pub role: String,
     pub created_at: String,
     pub is_self: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct EncryptedBrainEntry {
-    pub sealed_value: Option<String>,
-    pub masked_hint: Option<String>,
-    pub enabled: bool,
-    pub env_blocked: bool,
-    pub updated_at: Option<String>,
-    pub updated_by: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct BrainKeyVaultFile {
-    pub gemini: EncryptedBrainEntry,
-    pub claude: EncryptedBrainEntry,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ResolvedBrainKeys {
-    pub gemini_key: Option<String>,
-    pub gemini_env_blocked: bool,
-    pub claude_key: Option<String>,
-    pub claude_env_blocked: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProviderKeyPublicStatus {
-    pub provider: &'static str,
-    pub connected: bool,
-    pub has_stored_key: bool,
-    pub enabled: bool,
-    pub env_fallback_available: bool,
-    pub env_blocked: bool,
-    pub source_label: &'static str,
-    pub masked_hint: Option<String>,
-    pub updated_at: Option<String>,
-    pub updated_by: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BrainKeysPublicStatus {
-    pub gemini: ProviderKeyPublicStatus,
-    pub claude: ProviderKeyPublicStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -273,7 +227,7 @@ pub struct AppStore {
     pub pinned_owner_email: Option<String>,
     data_dir: PathBuf,
     accounts: Arc<RwLock<HashMap<String, StoredAccount>>>,
-    brain_keys: Arc<RwLock<BrainKeyVaultFile>>,
+    pub security_vault: SecurityVaultController,
     vaults: Arc<RwLock<HashMap<String, UserVault>>>,
     jobs: Arc<RwLock<Vec<CliReviewJob>>>,
     login_failures: Arc<RwLock<HashMap<String, (u32, i64)>>>, // ip -> (count, unlock_unix)
@@ -317,12 +271,6 @@ impl AppStore {
                 .await
                 .unwrap_or_default();
 
-        let brain_vault_path = data_dir.join("brain_vault.json");
-        let brain_vault_loaded: BrainKeyVaultFile =
-            read_verified_json::<BrainKeyVaultFile>(&brain_vault_path)
-                .await
-                .unwrap_or_default();
-
         // 예측 가능한 기본 데모 계정 시드를 생성하지 않고,
         // 서버 환경변수(OWNER_EMAIL + OWNER_INITIAL_PASSWORD)가 주어진 경우에만 오너 계정을 자동 생성합니다.
         let pinned_owner_email = std::env::var("OWNER_EMAIL")
@@ -341,19 +289,29 @@ impl AppStore {
             }
         }
 
+        let http = Client::builder()
+            .timeout(std::time::Duration::from_secs(90))
+            .build()
+            .unwrap_or_default();
+        let clean_sb_url = supabase_auth_url.filter(|s| !s.trim().is_empty());
+        let security_vault = SecurityVaultController::new(
+            http.clone(),
+            session_secret.clone(),
+            &data_dir,
+            clean_sb_url.clone(),
+        )
+        .await;
+
         Self {
-            http: Client::builder()
-                .timeout(std::time::Duration::from_secs(90))
-                .build()
-                .unwrap_or_default(),
-            supabase_auth_url: supabase_auth_url.filter(|s| !s.trim().is_empty()),
+            http,
+            supabase_auth_url: clean_sb_url,
             supabase_anon_key: supabase_anon_key.filter(|s| !s.trim().is_empty()),
             session_secret,
             allow_multi_signup,
             pinned_owner_email,
             data_dir,
             accounts: Arc::new(RwLock::new(accounts_map)),
-            brain_keys: Arc::new(RwLock::new(brain_vault_loaded)),
+            security_vault,
             vaults: Arc::new(RwLock::new(HashMap::new())),
             jobs: Arc::new(RwLock::new(Vec::new())),
             login_failures: Arc::new(RwLock::new(HashMap::new())),
@@ -737,7 +695,7 @@ impl AppStore {
 
     // ── Owner-Managed Closed Team Member Accounts ─────────────────
     pub async fn list_team_members(&self, auth: &AuthContext) -> Vec<TeamMemberInfo> {
-        if self.is_supabase_auth_shield() {
+        if !auth.is_owner() || self.is_supabase_auth_shield() {
             return vec![TeamMemberInfo {
                 email: auth.email.clone(),
                 role: auth.role.clone(),
@@ -840,199 +798,6 @@ impl AppStore {
         Ok(())
     }
 
-    // ── Hot-Swappable Encrypted Brain API Key Vault ───────────────
-    fn build_provider_public_status(
-        provider: &'static str,
-        env_var_name: &str,
-        entry: &EncryptedBrainEntry,
-    ) -> ProviderKeyPublicStatus {
-        let env_val = std::env::var(env_var_name)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let env_available = env_val.is_some();
-        let has_stored = entry.sealed_value.is_some();
-
-        let (connected, source_label, masked_hint) = if has_stored && entry.enabled {
-            (true, "암호화 저장소 연결됨", entry.masked_hint.clone())
-        } else if has_stored && !entry.enabled {
-            (false, "연결 해제됨 (다시 연결 가능)", entry.masked_hint.clone())
-        } else if !entry.env_blocked {
-            if let Some(ev) = &env_val {
-                (true, "서버 환경변수 연결됨", Some(mask_key_hint(ev)))
-            } else {
-                (false, "미등록", None)
-            }
-        } else if env_available {
-            (false, "기존 환경변수 키 차단됨", None)
-        } else {
-            (false, "미등록", None)
-        };
-
-        ProviderKeyPublicStatus {
-            provider,
-            connected,
-            has_stored_key: has_stored,
-            enabled: connected,
-            env_fallback_available: env_available,
-            env_blocked: entry.env_blocked,
-            source_label,
-            masked_hint,
-            updated_at: entry.updated_at.clone(),
-            updated_by: entry.updated_by.clone(),
-        }
-    }
-
-    pub async fn get_brain_keys_public_status(&self) -> BrainKeysPublicStatus {
-        let guard = self.brain_keys.read().await;
-        BrainKeysPublicStatus {
-            gemini: Self::build_provider_public_status("gemini", "GEMINI_API_KEY", &guard.gemini),
-            claude: Self::build_provider_public_status("claude", "ANTHROPIC_API_KEY", &guard.claude),
-        }
-    }
-
-    pub async fn set_brain_api_key(
-        &self,
-        provider: &str,
-        raw_key: &str,
-        actor_email: &str,
-    ) -> Result<BrainKeysPublicStatus, String> {
-        let clean = raw_key.trim();
-        if clean.len() < 10 || clean.len() > 256 {
-            return Err("유효한 API 키를 입력해 주세요 (10~256자).".into());
-        }
-        if clean.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err("API 키에 공백이나 제어 문자가 포함될 수 없습니다.".into());
-        }
-
-        let sealed = seal_vault_secret(clean, &self.session_secret)?;
-        let hint = mask_key_hint(clean);
-        let now = Utc::now().to_rfc3339();
-
-        let mut guard = self.brain_keys.write().await;
-        let slot = match provider.trim().to_ascii_lowercase().as_str() {
-            "gemini" => &mut guard.gemini,
-            "claude" | "anthropic" => &mut guard.claude,
-            _ => return Err("지원하지 않는 두뇌 제공자입니다 (gemini 또는 claude).".into()),
-        };
-        slot.sealed_value = Some(sealed);
-        slot.masked_hint = Some(hint);
-        slot.enabled = true;
-        slot.env_blocked = false;
-        slot.updated_at = Some(now);
-        slot.updated_by = Some(actor_email.to_string());
-
-        let path = self.data_dir.join("brain_vault.json");
-        atomic_write_verified_json(&path, &*guard).await?;
-        drop(guard);
-
-        Ok(self.get_brain_keys_public_status().await)
-    }
-
-    pub async fn set_brain_key_enabled(
-        &self,
-        provider: &str,
-        enabled: bool,
-        actor_email: &str,
-    ) -> Result<BrainKeysPublicStatus, String> {
-        let norm_prov = provider.trim().to_ascii_lowercase();
-        let env_name = match norm_prov.as_str() {
-            "gemini" => "GEMINI_API_KEY",
-            "claude" | "anthropic" => "ANTHROPIC_API_KEY",
-            _ => return Err("지원하지 않는 두뇌 제공자입니다.".into()),
-        };
-        let has_env = std::env::var(env_name)
-            .ok()
-            .is_some_and(|s| !s.trim().is_empty());
-
-        let mut guard = self.brain_keys.write().await;
-        let slot = if norm_prov == "gemini" {
-            &mut guard.gemini
-        } else {
-            &mut guard.claude
-        };
-
-        if enabled {
-            if slot.sealed_value.is_some() {
-                slot.enabled = true;
-                slot.env_blocked = false;
-            } else if has_env {
-                slot.env_blocked = false;
-            } else {
-                return Err("저장된 API 키가 없습니다. 새 API 키를 입력해 저장해 주세요.".into());
-            }
-        } else {
-            slot.enabled = false;
-            slot.env_blocked = true;
-        }
-        slot.updated_at = Some(Utc::now().to_rfc3339());
-        slot.updated_by = Some(actor_email.to_string());
-
-        let path = self.data_dir.join("brain_vault.json");
-        atomic_write_verified_json(&path, &*guard).await?;
-        drop(guard);
-
-        Ok(self.get_brain_keys_public_status().await)
-    }
-
-    pub async fn delete_brain_api_key(
-        &self,
-        provider: &str,
-        actor_email: &str,
-    ) -> Result<BrainKeysPublicStatus, String> {
-        let norm_prov = provider.trim().to_ascii_lowercase();
-        let mut guard = self.brain_keys.write().await;
-        let slot = match norm_prov.as_str() {
-            "gemini" => &mut guard.gemini,
-            "claude" | "anthropic" => &mut guard.claude,
-            _ => return Err("지원하지 않는 두뇌 제공자입니다.".into()),
-        };
-        slot.sealed_value = None;
-        slot.masked_hint = None;
-        slot.enabled = false;
-        slot.env_blocked = true;
-        slot.updated_at = Some(Utc::now().to_rfc3339());
-        slot.updated_by = Some(actor_email.to_string());
-
-        let path = self.data_dir.join("brain_vault.json");
-        atomic_write_verified_json(&path, &*guard).await?;
-        drop(guard);
-
-        Ok(self.get_brain_keys_public_status().await)
-    }
-
-    pub async fn resolve_brain_keys(&self) -> ResolvedBrainKeys {
-        let guard = self.brain_keys.read().await;
-        let resolve_one = |entry: &EncryptedBrainEntry, env_name: &str| -> (Option<String>, bool) {
-            if entry.enabled {
-                if let Some(sealed) = &entry.sealed_value {
-                    if let Ok(plain) = open_vault_secret(sealed, &self.session_secret) {
-                        if !plain.trim().is_empty() {
-                            return (Some(plain), false);
-                        }
-                    }
-                }
-            }
-            if entry.env_blocked || entry.sealed_value.is_some() {
-                return (None, true);
-            }
-            let env_val = std::env::var(env_name)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            (env_val, false)
-        };
-
-        let (gemini_key, gemini_env_blocked) = resolve_one(&guard.gemini, "GEMINI_API_KEY");
-        let (claude_key, claude_env_blocked) = resolve_one(&guard.claude, "ANTHROPIC_API_KEY");
-        ResolvedBrainKeys {
-            gemini_key,
-            gemini_env_blocked,
-            claude_key,
-            claude_env_blocked,
-        }
-    }
-
     // ── Unified Package MCP Engine & Instant MCP Key Revocation ───
     fn format_engine_title(pkg_name: &str) -> String {
         let head = pkg_name.split('(').next().unwrap_or(pkg_name).trim();
@@ -1132,6 +897,8 @@ impl AppStore {
     }
 
     pub async fn revoke_all_mcp_tokens(&self, workspace_uid: &str) -> Result<u32, String> {
+        // 일괄 차단 요청 시 세대 번호만 DB에 기록하고 백엔드 메모리에 적재된 API 세션은 즉시 비활성으로 소거합니다.
+        self.security_vault.purge_backend_ram().await;
         let mut vault = self.ensure_user_vault(workspace_uid).await;
         vault.mcp_key_generation = vault.mcp_key_generation.saturating_add(1);
         let next_gen = vault.mcp_key_generation;
