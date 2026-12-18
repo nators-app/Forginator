@@ -9,9 +9,27 @@
 # ==============================================================================
 set -euo pipefail
 
-REGION="${AWS_REGION:-ap-northeast-2}"
+# CloudShell 기본 리전이 시드니(ap-southeast-2)로 열려 있어도 서울(ap-northeast-2) 서버로 고정합니다.
+REGION="${FORGI_REGION:-ap-northeast-2}"
 REPO_URL="${FORGI_REPO_URL:-https://github.com/nators-app/Forginator.git}"
 PUBLIC_URL="${FORGI_PUBLIC_ORIGIN:-https://forgi.nators.app}"
+
+# 직전 실행에서 시드니 인스턴스에 임시 생성된 forgi.service 가 있다면 깔끔히 중지·정리합니다.
+if [[ "${CLEAN_SYDNEY:-1}" == "1" ]]; then
+  SYD_INST="$(aws lightsail get-instances --region ap-southeast-2 --query 'instances[?name==`ckn-db-sydney`]|[0].name' --output text 2>/dev/null || true)"
+  if [[ "$SYD_INST" == "ckn-db-sydney" ]]; then
+    SYD_DIR="$(mktemp -d /tmp/forgi-syd.XXXXXX)"
+    if aws lightsail get-instance-access-details --region ap-southeast-2 --instance-name ckn-db-sydney --protocol ssh --output json > "$SYD_DIR/a.json" 2>/dev/null; then
+      S_U="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accessDetails"]["username"])' "$SYD_DIR/a.json")"
+      S_IP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accessDetails"]["ipAddress"])' "$SYD_DIR/a.json")"
+      python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["accessDetails"]; open(sys.argv[2],"w").write(d["privateKey"]); open(sys.argv[3],"w").write(d["certKey"])' "$SYD_DIR/a.json" "$SYD_DIR/k" "$SYD_DIR/c.pub"
+      chmod 600 "$SYD_DIR/k" "$SYD_DIR/c.pub"
+      ssh -i "$SYD_DIR/k" -o "CertificateFile=$SYD_DIR/c.pub" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 "${S_U}@${S_IP}" \
+        "if sudo test -f /etc/systemd/system/forgi.service; then sudo systemctl disable --now forgi >/dev/null 2>&1 || true; sudo rm -rf /etc/systemd/system/forgi.service /etc/systemd/system/forgi.service.d /usr/local/bin/forginator; sudo systemctl daemon-reload; fi" 2>/dev/null || true
+    fi
+    rm -rf "$SYD_DIR"
+  fi
+fi
 
 echo "[1/6] 서울(${REGION}) Lightsail 대상 인스턴스 조회 중..."
 INSTANCE_NAME="${LIGHTSAIL_INSTANCE:-$(aws lightsail get-instances --region "$REGION" --query 'instances[?state.name==`running`]|[0].name' --output text)}"
@@ -32,17 +50,21 @@ fi
 
 # CloudShell $HOME 은 1GB 한도가 있으므로 빌드 산출물은 /tmp 대용량 공간에 둡니다.
 export CARGO_TARGET_DIR="/tmp/forginator-target"
-if [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+if [[ -x "/tmp/forginator-cargo/bin/cargo" ]]; then
+  export RUSTUP_HOME="/tmp/forginator-rustup"
+  export CARGO_HOME="/tmp/forginator-cargo"
+  export PATH="$CARGO_HOME/bin:$PATH"
+elif [[ -x "$HOME/.cargo/bin/cargo" ]]; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-if ! command -v cargo >/dev/null 2>&1; then
+if [[ ! -f "$CARGO_TARGET_DIR/release/forginator" ]] && ! command -v cargo >/dev/null 2>&1; then
   export RUSTUP_HOME="/tmp/forginator-rustup"
   export CARGO_HOME="/tmp/forginator-cargo"
   export PATH="$CARGO_HOME/bin:$PATH"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+  rustup target add wasm32-unknown-unknown
 fi
-rustup target add wasm32-unknown-unknown
 
 echo "[3/6] 최신 GitHub main 소스 확인 및 순정 Rust(WASM + 서버) 릴리스 바이너리 준비 중..."
 SRC_DIR="/tmp/forginator-src"
@@ -126,7 +148,7 @@ if [[ -n "$UNIT_FILE" ]]; then
   fi
 fi
 
-TARGET_PORT="${DETECTED_PORT:-${UNIT_PORT:-3000}}"
+TARGET_PORT="${DETECTED_PORT:-${UNIT_PORT:-8097}}"
 echo " -> 감지된 터널 포트: [${DETECTED_PORT:-없음}], 서비스 지정 포트: [${UNIT_PORT:-없음}] => 적용 포트: ${TARGET_PORT}"
 
 if [[ -n "$UNIT_FILE" ]]; then
