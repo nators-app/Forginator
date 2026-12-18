@@ -1,7 +1,7 @@
 mod ai_brain;
 mod mcp;
 mod store;
-mod tunnel_token;
+mod tunnel_seal;
 mod ui;
 
 use ai_brain::{parse_ai_json_output, run_ontology_review, EphemeralKeyOverride};
@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use store::{compute_doc_counts, AppStore};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tunnel_token::{check_supabase_key_safety, seal_tunnel_token, AgentTunnelClaims};
+use tunnel_seal::{check_supabase_key_safety, seal_tunnel_token, AgentTunnelClaims};
 
 const SESSION_COOKIE_NAME: &str = "forgi_session";
 

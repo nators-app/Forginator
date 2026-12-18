@@ -1,4 +1,4 @@
-use crate::tunnel_token::{open_tunnel_token, seal_tunnel_token, AgentTunnelClaims};
+use crate::tunnel_seal::{open_tunnel_token, seal_tunnel_token, AgentTunnelClaims};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
