@@ -60,9 +60,9 @@ pub enum TokenBand {
 impl TokenBand {
     pub fn label(&self) -> &'static str {
         match self {
-            TokenBand::Under4k => "초안 확장 구간 (4,000토큰 미만)",
-            TokenBand::Optimal4kTo10k => "권장 심층 기획 구간 (4,000 ~ 10,000토큰)",
-            TokenBand::Over10k => "분할 권장 구간 (10,000토큰 초과 · MCP 청크 읽기 활성)",
+            TokenBand::Under4k => "초안 단계 (4,000토큰 미만)",
+            TokenBand::Optimal4kTo10k => "적정 분량 (4,000 ~ 10,000토큰)",
+            TokenBand::Over10k => "장문 문서 (10,000토큰 초과 · 구역 분할 읽기)",
         }
     }
 }

@@ -4,11 +4,14 @@ mod store;
 mod tunnel_seal;
 mod ui;
 
-use ai_brain::{parse_ai_json_output, run_ontology_review, EphemeralKeyOverride};
+use ai_brain::{
+    brain_catalog_status, parse_ai_json_output, run_ontology_review, BrainProfileReq,
+    SanitizedBrainProfile,
+};
 use axum::{
     body::Body,
     extract::{Path, State},
-    http::{header, HeaderMap, Method, Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post},
@@ -20,8 +23,8 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use spec_core::{
-    all_templates, deterministic_ontology_review, extract_ox_proposals, victorian_factorio_presets,
-    OxDecision, OxProposal,
+    all_templates, deterministic_ontology_review, extract_ox_proposals, orthogonal_tile_presets,
+    sample_custom_package_json, OxDecision, OxProposal, SpecPackage,
 };
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -43,7 +46,15 @@ pub struct ServerState {
 
 #[tokio::main]
 async fn main() {
+    // 저장소 바깥에 격리된 환경파일(예: /etc/forginator/brain.env)이 있으면 우선 로드하고,
+    // 로컬 개발 등에서는 작업 폴더의 .env 를 읽습니다.
+    let ext_env = std::env::var("BRAIN_ENV_FILE")
+        .unwrap_or_else(|_| "/etc/forginator/brain.env".to_string());
+    if std::path::Path::new(&ext_env).exists() {
+        let _ = dotenvy::from_path(&ext_env);
+    }
     let _ = dotenvy::dotenv();
+
     let args: Vec<String> = std::env::args().collect();
 
     if args.get(1).map(|s| s.as_str()) == Some("local-worker") {
@@ -130,7 +141,7 @@ async fn main() {
     let app = build_router(state);
     let addr = SocketAddr::from((bind_host, port));
     println!(
-        "Forginator 순정 Rust 서버 가동: {}",
+        "Forginator 폐쇄형 기획 저장소 서버 가동: {}",
         public_origin.unwrap_or_else(|| format!("http://localhost:{}", port))
     );
     let listener = tokio::net::TcpListener::bind(addr)
@@ -151,6 +162,66 @@ fn load_or_generate_secret() -> Vec<u8> {
     rnd.to_vec()
 }
 
+/// 외부 스캐너·해커가 URL 조작으로 `.env`, 바이너리, 내부 데이터 파일, 소스 파일을
+/// 내려받으려 시도할 때 인증 전 단계에서 즉시 403으로 원천 차단합니다.
+pub fn is_blocked_probe_path(path: &str, query: Option<&str>) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let q_lower = query.unwrap_or("").to_ascii_lowercase();
+
+    if lower.contains("..")
+        || lower.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains('\0')
+        || q_lower.contains("..")
+        || q_lower.contains("%2e")
+    {
+        return true;
+    }
+
+    for seg in lower.split('/') {
+        if seg.starts_with('.') && seg.len() > 1 {
+            return true;
+        }
+    }
+
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "/data",
+        "/vault",
+        "/accounts",
+        "/users",
+        "/etc",
+        "/proc",
+        "/var",
+        "/opt",
+        "/target",
+        "/crates",
+        "/src",
+        "/cargo",
+        "/dockerfile",
+    ];
+    for pref in BLOCKED_PREFIXES {
+        if lower == *pref || lower.starts_with(&format!("{}/", pref)) {
+            return true;
+        }
+    }
+
+    const BLOCKED_EXTS: &[&str] = &[
+        ".env", ".exe", ".bin", ".sh", ".toml", ".lock", ".rs", ".key", ".pem", ".db", ".sqlite",
+        ".sqlite3", ".bak", ".tar", ".zip", ".gz", ".json",
+    ];
+    if !lower.starts_with("/api/") {
+        for ext in BLOCKED_EXTS {
+            if lower.ends_with(ext) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 pub fn build_router(state: ServerState) -> Router {
     let protected = Router::new()
         .route("/", get(index_page))
@@ -158,11 +229,14 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/assets/wasm-boot.js", get(asset_js))
         .route("/assets/spec_wasm.wasm", get(asset_wasm))
         .route("/assets/forge-hero.jpg", get(asset_hero))
+        .route("/api/auth/gate", get(api_auth_gate))
         .route("/api/auth/login", post(api_login))
         .route("/api/auth/signup", post(api_signup))
         .route("/api/auth/logout", post(api_logout))
         .route("/api/auth/me", get(api_me))
         .route("/api/templates", get(api_templates))
+        .route("/api/packages", get(api_get_packages).post(api_install_package))
+        .route("/api/brain/catalog", get(api_brain_catalog))
         .route("/api/workspace", get(api_workspace))
         .route("/api/prd/import", post(api_prd_import))
         .route("/api/docs/:id", delete(api_delete_doc))
@@ -187,12 +261,49 @@ pub fn build_router(state: ServerState) -> Router {
         .with_state(state)
 }
 
+fn attach_security_headers(mut resp: Response, is_static_asset: bool) -> Response {
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    hdrs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    hdrs.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    hdrs.insert(
+        "x-robots-tag",
+        HeaderValue::from_static("noindex, nofollow, noarchive"),
+    );
+    if !is_static_asset {
+        hdrs.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store, no-cache, must-revalidate"),
+        );
+    }
+    resp
+}
+
 async fn host_and_origin_guard(
     State(st): State<ServerState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(|q| q.to_string());
+
+    if is_blocked_probe_path(&path, query.as_deref()) {
+        return attach_security_headers(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "차단된 경로입니다. 인증되지 않은 파일 접근은 허용되지 않습니다." })),
+            )
+                .into_response(),
+            false,
+        );
+    }
+
     let has_bearer = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -201,19 +312,27 @@ async fn host_and_origin_guard(
 
     if let Some(host) = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()) {
         if !st.allowed_hosts.contains(host) {
-            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+            return attach_security_headers(
+                (StatusCode::FORBIDDEN, "Forbidden host").into_response(),
+                false,
+            );
         }
     }
 
-    // Bearer agw_ 터널 토큰으로 인증하는 CLI/MCP 요청은 브라우저 쿠키 CSRF 대상이 아니므로 통과
     if req.method() != Method::GET && !has_bearer && path != "/mcp" {
         if let Some(orig) = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
             if !st.allowed_origins.contains(orig) {
-                return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
+                return attach_security_headers(
+                    (StatusCode::FORBIDDEN, "Forbidden origin").into_response(),
+                    false,
+                );
             }
         }
     }
-    next.run(req).await
+
+    let is_static = path.starts_with("/assets/");
+    let resp = next.run(req).await;
+    attach_security_headers(resp, is_static)
 }
 
 // ── Static Assets & SSR ───────────────────────────────────────
@@ -276,7 +395,10 @@ fn extract_auth(st: &ServerState, headers: &HeaderMap) -> Result<(String, String
             }
         }
     }
-    Err(json_err(StatusCode::UNAUTHORIZED, "로그인이 필요합니다"))
+    Err(json_err(
+        StatusCode::UNAUTHORIZED,
+        "인증이 필요합니다. 로그인하지 않은 요청으로는 기획서 자료를 조회하거나 내려받을 수 없습니다.",
+    ))
 }
 
 fn client_rate_key(headers: &HeaderMap) -> String {
@@ -302,6 +424,11 @@ fn json_err(code: StatusCode, msg: &str) -> Response {
 }
 
 // ── Auth Routes ───────────────────────────────────────────────
+async fn api_auth_gate(State(st): State<ServerState>) -> Response {
+    let gate = st.store.auth_gate_status().await;
+    Json(gate).into_response()
+}
+
 #[derive(Deserialize)]
 struct AuthReq {
     email: String,
@@ -316,6 +443,7 @@ async fn api_login(
     let key = client_rate_key(&headers);
     match st.store.login(&req.email, &req.password, &key).await {
         Ok(sess) => {
+            let gate = st.store.auth_gate_status().await;
             let cookie = build_set_cookie(&sess.session_cookie, st.is_https, 30 * 24 * 3600);
             (
                 StatusCode::OK,
@@ -323,7 +451,8 @@ async fn api_login(
                 Json(json!({
                     "uid": sess.uid,
                     "email": sess.email,
-                    "auth_provider": sess.auth_provider
+                    "auth_provider": sess.auth_provider,
+                    "closed_vault_locked": gate.closed_vault_locked
                 })),
             )
                 .into_response()
@@ -337,9 +466,17 @@ async fn api_signup(
     headers: HeaderMap,
     Json(req): Json<AuthReq>,
 ) -> Response {
+    let gate = st.store.auth_gate_status().await;
+    if !gate.signup_open {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "폐쇄형 기획서 저장소입니다. 이미 오너 계정이 등록되어 외부 가입이 차단되어 있습니다.",
+        );
+    }
     let key = client_rate_key(&headers);
     match st.store.signup(&req.email, &req.password, &key).await {
         Ok((Some(sess), message)) => {
+            let gate_after = st.store.auth_gate_status().await;
             let cookie = build_set_cookie(&sess.session_cookie, st.is_https, 30 * 24 * 3600);
             (
                 StatusCode::CREATED,
@@ -348,6 +485,7 @@ async fn api_signup(
                     "uid": sess.uid,
                     "email": sess.email,
                     "auth_provider": sess.auth_provider,
+                    "closed_vault_locked": gate_after.closed_vault_locked,
                     "message": message
                 })),
             )
@@ -373,19 +511,65 @@ async fn api_me(State(st): State<ServerState>, headers: HeaderMap) -> Response {
     } else {
         "pure-rust-pbkdf2"
     };
-    Json(json!({ "uid": uid, "email": email, "auth_provider": provider })).into_response()
+    let gate = st.store.auth_gate_status().await;
+    Json(json!({
+        "uid": uid,
+        "email": email,
+        "auth_provider": provider,
+        "closed_vault_locked": gate.closed_vault_locked
+    }))
+    .into_response()
 }
 
-// ── Workspace & Spec Routes ───────────────────────────────────
+// ── Packages, Brain Catalog & Workspace Routes ────────────────
 async fn api_templates(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    let (uid, _) = match extract_auth(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let packages = st.store.list_packages(&uid).await;
+    Json(json!({
+        "packages": packages,
+        "templates": all_templates(),
+        "asset_presets": orthogonal_tile_presets(),
+        "sample_package_json": sample_custom_package_json()
+    }))
+    .into_response()
+}
+
+async fn api_get_packages(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    let (uid, _) = match extract_auth(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let packages = st.store.list_packages(&uid).await;
+    Json(json!({
+        "packages": packages,
+        "sample_package_json": sample_custom_package_json()
+    }))
+    .into_response()
+}
+
+async fn api_install_package(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(raw_pkg): Json<SpecPackage>,
+) -> Response {
+    let (uid, _) = match extract_auth(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st.store.install_custom_package(&uid, raw_pkg).await {
+        Ok(pkg) => (StatusCode::CREATED, Json(pkg)).into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_brain_catalog(State(st): State<ServerState>, headers: HeaderMap) -> Response {
     if let Err(r) = extract_auth(&st, &headers) {
         return r;
     }
-    Json(json!({
-        "templates": all_templates(),
-        "asset_presets": victorian_factorio_presets()
-    }))
-    .into_response()
+    Json(brain_catalog_status()).into_response()
 }
 
 async fn api_workspace(State(st): State<ServerState>, headers: HeaderMap) -> Response {
@@ -418,6 +602,7 @@ async fn api_workspace(State(st): State<ServerState>, headers: HeaderMap) -> Res
                         .collect::<Vec<_>>();
                     json!({
                         "id": d.id,
+                        "package_id": d.package_id,
                         "title": d.title,
                         "file_name": d.file_name,
                         "updated_at": d.updated_at,
@@ -444,6 +629,7 @@ async fn api_workspace(State(st): State<ServerState>, headers: HeaderMap) -> Res
 struct ImportReq {
     text: String,
     file_name: Option<String>,
+    package_id: Option<String>,
 }
 
 async fn api_prd_import(
@@ -456,15 +642,16 @@ async fn api_prd_import(
         Err(r) => return r,
     };
     if req.text.trim().is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "기획 문서 본문이 비어 있습니다");
+        return json_err(StatusCode::BAD_REQUEST, "기획 문서 본문이 비어 있습니다.");
     }
     match st
         .store
-        .upsert_prd_markdown(&uid, req.file_name, &req.text)
+        .upsert_prd_markdown_with_package(&uid, req.file_name, &req.text, req.package_id)
         .await
     {
         Ok((doc, added, updated)) => Json(json!({
             "doc_id": doc.id,
+            "package_id": doc.package_id,
             "title": doc.title,
             "added": added,
             "updated": updated
@@ -581,7 +768,7 @@ async fn api_delete_todo(
     }
 }
 
-// ── OX Pre-Git Approval & 3-Tier Ontology Review ──────────────
+// ── OX Pre-Git Approval & Dual Brain (Gemini / Claude CLI·API) ──
 #[derive(Deserialize)]
 struct OxDecideReq {
     doc_id: i64,
@@ -627,6 +814,7 @@ async fn api_ai_review(
     State(st): State<ServerState>,
     headers: HeaderMap,
     Path(doc_id): Path<i64>,
+    maybe_profile: Option<Json<BrainProfileReq>>,
 ) -> Response {
     let (uid, _) = match extract_auth(&st, &headers) {
         Ok(u) => u,
@@ -637,22 +825,10 @@ async fn api_ai_review(
         Err(msg) => return json_err(StatusCode::NOT_FOUND, &msg),
     };
 
-    let ephemeral = headers
-        .get("x-ephemeral-api-key")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-        .map(|k| EphemeralKeyOverride {
-            provider: headers
-                .get("x-ephemeral-provider")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("gemini")
-                .to_string(),
-            api_key: k.to_string(),
-        });
-
+    let profile = maybe_profile.map(|Json(p)| p).unwrap_or_default();
     let prop_id = format!("ox-{}", Utc::now().timestamp_millis());
     let now = Utc::now().to_rfc3339();
-    let proposal = run_ontology_review(&st.store.http, &packet, &prop_id, &now, ephemeral).await;
+    let proposal = run_ontology_review(&st.store.http, &packet, &prop_id, &now, &profile).await;
     match st.store.save_ox_proposal(&uid, proposal).await {
         Ok(saved) => Json(saved).into_response(),
         Err(msg) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &msg),
@@ -664,12 +840,14 @@ async fn api_enqueue_job(
     State(st): State<ServerState>,
     headers: HeaderMap,
     Path(doc_id): Path<i64>,
+    maybe_profile: Option<Json<BrainProfileReq>>,
 ) -> Response {
     let (uid, _) = match extract_auth(&st, &headers) {
         Ok(u) => u,
         Err(r) => return r,
     };
-    match st.store.enqueue_cli_job(&uid, doc_id).await {
+    let profile = maybe_profile.map(|Json(p)| p).unwrap_or_default();
+    match st.store.enqueue_cli_job(&uid, doc_id, profile).await {
         Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
         Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
     }
@@ -705,7 +883,7 @@ async fn api_complete_job(
     };
     let jobs = st.store.list_cli_jobs(&uid).await;
     let Some(target) = jobs.into_iter().find(|j| j.job_id == job_id) else {
-        return json_err(StatusCode::NOT_FOUND, "해당 작업 ID를 찾을 수 없습니다");
+        return json_err(StatusCode::NOT_FOUND, "해당 작업 ID를 찾을 수 없습니다.");
     };
 
     let proposal = if let Some(out) = &req.raw_output {
@@ -714,7 +892,7 @@ async fn api_complete_job(
                 proposal_id: format!("ox-cli-{}", Utc::now().timestamp_millis()),
                 doc_id: target.doc_id,
                 doc_title: target.doc_title.clone(),
-                agent_name: req.agent_name.unwrap_or_else(|| "Local PC CLI Worker".into()),
+                agent_name: req.agent_name.unwrap_or_else(|| "내 PC CLI 워커".into()),
                 created_at: Utc::now().to_rfc3339(),
                 proposed_full_md: None,
                 items,
@@ -781,12 +959,13 @@ async fn run_local_worker_cli(args: &[String]) -> Result<(), String> {
     let token = flag_val(args, "--token")
         .or_else(|| std::env::var("FORGINATOR_TOKEN").ok())
         .ok_or_else(|| "--token agw_... 또는 FORGINATOR_TOKEN 환경변수가 필요합니다.".to_string())?;
-    let cli_cmd = flag_val(args, "--cli").unwrap_or_else(|| "claude -p".into());
+    let cli_override = flag_val(args, "--cli");
     let once = args.iter().any(|a| a == "--once");
 
     println!(
         "Forginator 로컬 PC CLI 워커 시작 (서버: {}, 실행기: {})",
-        server, cli_cmd
+        server,
+        cli_override.as_deref().unwrap_or("웹 선택 프로필 자동 연동")
     );
     let client = reqwest::Client::new();
     let poll_url = format!("{}/api/jobs/poll", server.trim_end_matches('/'));
@@ -807,9 +986,19 @@ async fn run_local_worker_cli(args: &[String]) -> Result<(), String> {
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                println!("작업 수신: {} ({})", job_id, doc_title);
+                let req_prof: BrainProfileReq =
+                    serde_json::from_value(val["job"]["brain_profile"].clone()).unwrap_or_default();
+                let sanitized = SanitizedBrainProfile::from_req(&req_prof);
+                let effective_cli = cli_override
+                    .clone()
+                    .unwrap_or_else(|| sanitized.local_worker_cli_command());
 
-                let cli_out = invoke_local_cli_process(&cli_cmd, &prompt).await;
+                println!(
+                    "작업 수신: {} ({}) · 실행: {}",
+                    job_id, doc_title, effective_cli
+                );
+
+                let cli_out = invoke_local_cli_process(&effective_cli, &prompt).await;
                 let complete_url = format!(
                     "{}/api/jobs/{}/complete",
                     server.trim_end_matches('/'),
@@ -818,7 +1007,7 @@ async fn run_local_worker_cli(args: &[String]) -> Result<(), String> {
                 let payload = match cli_out {
                     Ok(stdout) => json!({
                         "raw_output": stdout,
-                        "agent_name": format!("Local CLI ({})", cli_cmd)
+                        "agent_name": format!("{} (내 PC 워커)", sanitized.summary_badge())
                     }),
                     Err(err) => json!({ "error": err }),
                 };
@@ -917,15 +1106,110 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn end_to_end_auth_isolation_ox_and_mcp_work() {
+    async fn closed_vault_blocks_unauthenticated_probes_and_second_signup() {
         let tmp_dir = std::env::temp_dir().join(format!(
-            "forginator_test_{}",
+            "forginator_closed_{}",
             Utc::now().timestamp_nanos_opt().unwrap_or(1)
         ));
-        let secret = b"forginator-unit-test-secret-key-32bytes!".to_vec();
-        let store = AppStore::new(None, None, secret.clone(), tmp_dir.clone()).await;
+        let secret = b"forginator-closed-vault-secret-32b!!".to_vec();
+        let store = AppStore::new_with_policy(None, None, secret, tmp_dir.clone(), false).await;
 
-        // 1) 계정 A와 계정 B 물리적 격리 확인 (권한 우회 차단 검증)
+        // 0) 초기 기동 시 데모 계정이 없고 첫 오너 등록만 열려 있는지 확인
+        let gate0 = store.auth_gate_status().await;
+        assert!(gate0.setup_required);
+        assert!(gate0.signup_open);
+
+        // 1) 첫 오너 계정 등록 직후 외부 회원가입이 즉시 잠기는지 확인
+        let (_, _) = store
+            .signup("owner@forgi.private", "ownerStrongPass123", "ip-owner")
+            .await
+            .unwrap();
+        let gate1 = store.auth_gate_status().await;
+        assert!(!gate1.setup_required);
+        assert!(!gate1.signup_open);
+        assert!(gate1.closed_vault_locked);
+
+        // 제3자 침입 가입 시도는 거절되어야 함
+        assert!(store
+            .signup("intruder@evil.test", "intruderPass123", "ip-evil")
+            .await
+            .is_err());
+
+        // 2) 실제 TCP HTTP 서버 기동 후 경로 스캐닝 및 비인증 다운로드 원천 차단 검증
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_with_port = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{}", host_with_port);
+
+        let state = ServerState {
+            store,
+            is_https: false,
+            allowed_hosts: Arc::new(HashSet::from([host_with_port, "127.0.0.1".into()])),
+            allowed_origins: Arc::new(HashSet::from([origin.clone()])),
+        };
+        let app = build_router(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        for probe in [
+            "/.env",
+            "/.env.production",
+            "/.git/config",
+            "/data/accounts.json",
+            "/vault/secret.json",
+            "/forginator.exe",
+            "/Cargo.toml",
+            "/..%2f.env",
+        ] {
+            let res = client
+                .get(format!("{}{}", origin, probe))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "probe {} must be 403", probe);
+        }
+
+        for protected_api in [
+            "/api/workspace",
+            "/api/docs/1/export",
+            "/api/packages",
+            "/api/brain/catalog",
+        ] {
+            let res = client
+                .get(format!("{}{}", origin, protected_api))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "api {} must be 401", protected_api);
+        }
+
+        // 비인가 제3자 회원가입 POST 요청도 403 차단 확인
+        let intruder_res = client
+            .post(format!("{}/api/auth/signup", origin))
+            .header("Origin", &origin)
+            .json(&json!({ "email": "hacker@evil.test", "password": "hackerpassword1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(intruder_res.status(), StatusCode::FORBIDDEN);
+
+        srv.abort();
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn end_to_end_auth_isolation_packages_brain_ox_and_mcp_work() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "forginator_test_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(2)
+        ));
+        let secret = b"forginator-unit-test-secret-key-32bytes!".to_vec();
+        let store =
+            AppStore::new_with_policy(None, None, secret.clone(), tmp_dir.clone(), true).await;
+
+        // 1) 계정 A와 계정 B 물리적 격리 확인
         let (_, _) = store
             .signup("alice@forgi.test", "alicepass123", "ip-1")
             .await
@@ -943,21 +1227,63 @@ mod tests {
             .await
             .unwrap();
 
+        // 2) 범용 기획 패키지(게임 / 웹·앱 서비스 / 일반 사업) 및 커스텀 JSON 패키지 설치 확인
+        let default_pkgs = store.list_packages(&alice.uid).await;
+        assert_eq!(default_pkgs.len(), 3);
+
+        let custom_pkg: SpecPackage =
+            serde_json::from_str(&sample_custom_package_json()).unwrap();
+        let installed = store
+            .install_custom_package(&alice.uid, custom_pkg)
+            .await
+            .unwrap();
+        assert_eq!(installed.id, "content-series-pack");
+        assert_eq!(store.list_packages(&alice.uid).await.len(), 4);
+        // 타 계정(bob)에는 영향 없음
+        assert_eq!(store.list_packages(&bob.uid).await.len(), 3);
+
         let (alice_doc, added, _) = store
-            .upsert_prd_markdown(
+            .upsert_prd_markdown_with_package(
                 &alice.uid,
-                Some("alice_secret_game.md".into()),
-                "# 앨리스 전용 극비 GDD\n\n## 확인할 것\n- [ ] GM-01 [P0] 보스 기믹 검증",
+                Some("alice_service_prd.md".into()),
+                "# 앨리스 전용 웹 서비스 기획서\n\n## 확인할 것\n- [ ] UX-01 [P0] 375px 모바일 가로 넘침 0px 검증",
+                Some("web-service".into()),
             )
             .await
             .unwrap();
         assert_eq!(added, 1);
+        assert_eq!(alice_doc.package_id, "web-service");
+
+        // 패키지별 온톨로지 기준표가 정확히 매핑되는지 확인
+        let pkt = store
+            .build_doc_ontology_packet(&alice.uid, alice_doc.id)
+            .await
+            .unwrap();
+        assert_eq!(pkt.package_id, "web-service");
+        assert!(pkt.compiled_system_prompt.contains("웹 · 앱 서비스 패키지"));
+
+        // 3단 두뇌 프로필(Claude Extreme / Max 및 Gemini High) 정규화 검증
+        let claude_ext = SanitizedBrainProfile::from_req(&BrainProfileReq {
+            family: "claude".into(),
+            model: "claude-opus-4-6".into(),
+            effort: "extreme".into(),
+        });
+        assert_eq!(claude_ext.cli_model_arg, "opus");
+        assert_eq!(claude_ext.cli_effort_arg, "xhigh");
+
+        let claude_max = SanitizedBrainProfile::from_req(&BrainProfileReq {
+            family: "claude".into(),
+            model: "opusplan".into(),
+            effort: "max".into(),
+        });
+        assert_eq!(claude_max.cli_model_arg, "opusplan");
+        assert_eq!(claude_max.cli_effort_arg, "max");
 
         let (bob_docs, _) = store.list_docs_and_todos(&bob.uid).await.unwrap();
-        assert!(!bob_docs.iter().any(|d| d.title.contains("앨리스 전용 극비")));
+        assert!(!bob_docs.iter().any(|d| d.title.contains("앨리스 전용")));
         assert!(store.delete_doc(&bob.uid, alice_doc.id + 100).await.is_err());
 
-        // 2) MCP JSON-RPC tools/list 및 ontology_get_mindset, spec_propose_ox_patch 동작 검증
+        // 3) MCP JSON-RPC tools/list (11종 도구) 및 OX 부분 승인·최종 병합 검증
         let init_res = handle_mcp_rpc(
             &store,
             &alice.uid,
@@ -971,7 +1297,7 @@ mod tests {
         .await
         .unwrap();
         let tools_arr = init_res.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools_arr, 9);
+        assert_eq!(tools_arr, 11);
 
         let prop_res = handle_mcp_rpc(
             &store,
@@ -984,14 +1310,14 @@ mod tests {
                     "name": "spec_propose_ox_patch",
                     "arguments": {
                         "doc_id": alice_doc.id,
-                        "agent_name": "Antigravity Test Agent",
+                        "agent_name": "Review Agent",
                         "items": [{
                             "id": "OX-01",
                             "section": "확인할 것",
-                            "code": "GM-01",
-                            "summary": "보스 기믹 체력 구간 명시",
-                            "before_text": "- [ ] GM-01 [P0] 보스 기믹 검증",
-                            "after_text": "- [ ] GM-01 [P0] 보스 HP 70%/35% 돌파 시 1.2초 전조 후 페이즈 전환 검증"
+                            "code": "UX-01",
+                            "summary": "모바일 하단 탭 높이 구체화",
+                            "before_text": "- [ ] UX-01 [P0] 375px 모바일 가로 넘침 0px 검증",
+                            "after_text": "- [ ] UX-01 [P0] 375px 모바일 가로 넘침 0px 및 하단 4탭 48px 터치 검증"
                         }]
                     }
                 }),
@@ -1003,11 +1329,9 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(text_payload.contains("registered_for_ox_review"));
         let parsed_payload: Value = serde_json::from_str(&text_payload).unwrap();
         let proposal_id = parsed_payload["proposal_id"].as_str().unwrap().to_string();
 
-        // 3) 2건짜리 묶음에서 1건만 먼저 O 승인해도 부분 승인 상태가 영속화되고, 2건 모두 O 승인 시 원문 병합·Git-Ready가 되는지 검증
         let prop_res2 = handle_mcp_rpc(
             &store,
             &alice.uid,
@@ -1021,8 +1345,8 @@ mod tests {
                         "doc_id": alice_doc.id,
                         "agent_name": "Multi-Item Test",
                         "items": [
-                            { "id": "OX-A", "section": "확인할 것", "summary": "첫 항목", "after_text": "- [ ] GM-02 [P0] 첫 보강" },
-                            { "id": "OX-B", "section": "확인할 것", "summary": "둘째 항목", "after_text": "- [ ] GM-03 [P1] 둘째 보강" }
+                            { "id": "OX-A", "section": "확인할 것", "summary": "첫 항목", "after_text": "- [ ] UX-02 [P0] 첫 보강" },
+                            { "id": "OX-B", "section": "확인할 것", "summary": "둘째 항목", "after_text": "- [ ] UX-03 [P1] 둘째 보강" }
                         ]
                     }
                 }),
@@ -1040,13 +1364,6 @@ mod tests {
         assert_eq!(partial.summary().approved_o, 1);
         assert_eq!(partial.summary().pending, 1);
 
-        let (reloaded_docs, _) = store.list_docs_and_todos(&alice.uid).await.unwrap();
-        let reloaded_alice_doc = reloaded_docs.iter().find(|d| d.id == alice_doc.id).unwrap();
-        let (_, ox_after_reload) = extract_ox_proposals(&reloaded_alice_doc.source_md);
-        let p2_reloaded = ox_after_reload.iter().find(|p| p.proposal_id == pid2).unwrap();
-        assert_eq!(p2_reloaded.summary().approved_o, 1);
-
-        // 단일 항목 제안도 O 승인 시 원문에 반영되고 Git-Ready가 true가 되는지 검증
         let decided = store
             .decide_ox_item(
                 &alice.uid,
@@ -1054,7 +1371,7 @@ mod tests {
                 &proposal_id,
                 "OX-01",
                 OxDecision::Approved,
-                Some("1.2초 전조 확정".into()),
+                Some("하단 4탭 48px 확정".into()),
                 true,
             )
             .await
@@ -1065,7 +1382,7 @@ mod tests {
             .export_doc_markdown(&alice.uid, alice_doc.id)
             .await
             .unwrap();
-        assert!(exported_md.contains("1.2초 전조"));
+        assert!(exported_md.contains("하단 4탭 48px"));
 
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }

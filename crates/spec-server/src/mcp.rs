@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use spec_core::{
     all_templates, chunk_concept, compose_asset_prompt, extract_ox_proposals,
-    scan_cross_doc_mismatches, standard_game_ontology_graph, strip_embedded_ox,
-    victorian_factorio_presets, AssetPromptParams, DocForScan, OxDecision, OxPatchItem, OxProposal,
+    orthogonal_tile_presets, sample_custom_package_json, scan_cross_doc_mismatches,
+    strip_embedded_ox, AssetPromptParams, DocForScan, OxDecision, OxPatchItem, OxProposal,
+    SpecPackage,
 };
 
 #[derive(Debug, Deserialize)]
@@ -52,22 +53,39 @@ pub fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "ontology_get_mindset",
-            "description": "컨텍스트가 저장되지 않은 어떤 AI라도 즉시 게임 기획서(PRD·GDD·DB·ASSET·서버PRD)를 일관된 기준으로 검토·작성하도록 「입력-온톨로지 엔티티 그래프-출력 OX 계약」 데이터 마인드셋을 반환합니다.",
+            "description": "이전 대화 기억이 없는 AI도 현재 패키지의 기준표대로 기획서를 검토·작성할 수 있게 「입력 문서 - 패키지 기준표 - OX 출력 계약」 패킷을 반환합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "doc_id": { "type": "integer", "description": "특정 문서까지 결합한 완성 패킷이 필요할 때 문서 ID (생략 시 표준 온톨로지 그래프 반환)" }
+                    "doc_id": { "type": "integer", "description": "특정 문서까지 묶은 완성 패킷이 필요할 때 문서 ID (생략 시 현재 패키지 기준표 반환)" },
+                    "package_id": { "type": "string", "description": "패키지 ID (예: game-studio, web-service, general-project)" }
+                }
+            }
+        },
+        {
+            "name": "spec_list_packages",
+            "description": "설치된 기획 패키지 목록(게임 기획 패키지, 웹·앱 서비스 패키지, 일반 사업·프로젝트 패키지 및 사용자 등록 패키지)과 패키지별 양식·기준표를 조회합니다.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "spec_install_package",
+            "description": "게임 외 새로운 분야의 기획 패키지 포맷(양식·자동완성·검토 기준표 JSON)을 저장소에 추가하거나 갱신합니다.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["package"],
+                "properties": {
+                    "package": { "type": "object", "description": "SpecPackage 규격 JSON 객체" }
                 }
             }
         },
         {
             "name": "spec_list_docs",
-            "description": "Forginator 볼트에 저장된 모든 게임 기획 문서 폴더, 토큰 분량(4,000~10,000 구간), 검토·미결·OX 결재 대기 건수를 조회합니다.",
+            "description": "저장소에 있는 내 기획 문서 목록, 패키지 종류, 토큰 분량(4,000~10,000 구간), 검토·미결·OX 대기 건수를 조회합니다.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "spec_read_concept",
-            "description": "4,000~10,000+ 토큰 분량의 게임 기획 원문을 섹션 청크 단위로 손실 없이 읽습니다.",
+            "description": "4,000~10,000+ 토큰 분량의 기획서 원문을 구역 청크 단위로 손실 없이 읽습니다.",
             "inputSchema": {
                 "type": "object",
                 "required": ["doc_id"],
@@ -80,17 +98,22 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "spec_list_templates",
-            "description": "6대 게임 기획 표준 양식과 클린룸 직교 타일 에셋 프롬프트 10종 구조 레시피를 조회합니다.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "선택한 기획 패키지(기본: 모든 패키지)의 문서 양식과 타일 에셋 프롬프트 10종 레시피를 조회합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package_id": { "type": "string" }
+                }
+            }
         },
         {
             "name": "spec_scan_mismatches",
-            "description": "저장된 다중 기획 문서 사이의 우선순위 충돌, 에셋 파일명 해상도 접미사(`<가로>x<세로>.png`) 누락, 다국어 DB 열 누락(`MM-xx`)을 정적 연산합니다.",
+            "description": "저장된 다중 기획 문서 사이의 우선순위 충돌, 파일명 해상도 접미사(`<가로>x<세로>.png`) 누락, 다국어 표 열 누락(`MM-xx`)을 검사합니다.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "asset_build_prompt",
-            "description": "투영법(직교 캐비닛 투영 등), 시대·재질, 팔레트, 배경 알파 규격, 오브젝트 목록을 받아 시각 일관성이 고정된 게임 에셋 시트 프롬프트를 조립합니다.",
+            "description": "투영 각도, 시대·재질, 색상 팔레트, 투명 배경 조건, 오브젝트 목록을 받아 시각 일관성이 맞춰진 타일 에셋 프롬프트를 조합합니다.",
             "inputSchema": {
                 "type": "object",
                 "required": ["subject_items"],
@@ -106,7 +129,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "spec_propose_ox_patch",
-            "description": "Git 저장소에 직접 커밋하기 전, AI가 보완한 요구사항/수식/에셋 명세를 웹 OX 결재판에 상정합니다.",
+            "description": "Git에 바로 반영하기 전, AI가 다듬은 요구사항·수식·명세 수정안을 웹 OX 검토 화면에 올립니다.",
             "inputSchema": {
                 "type": "object",
                 "required": ["doc_id", "items"],
@@ -136,12 +159,12 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "spec_poll_updates",
-            "description": "1시간 주기 예약작업(/schedule) 또는 CLI 에이전트가 최근 수정된 문서, 미검수 초안, 작가의 O 승인 / X 반려(작가의 말) 결재 결과를 확인합니다.",
+            "description": "주기적 예약 작업이나 CLI 에이전트가 최근 수정된 문서, 미검토 초안, O 승인 / X 반려(작가 메모) 결과를 확인합니다.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "spec_export_git_ready",
-            "description": "OX 결재판에서 승인 완료된 기획 문서를 Git 리포지토리 커밋용 규격 마크다운으로 반출합니다.",
+            "description": "OX 검토에서 승인된 기획 문서를 Git 커밋용 마크다운으로 내보냅니다.",
             "inputSchema": {
                 "type": "object",
                 "required": ["doc_id"],
@@ -171,7 +194,7 @@ pub async fn handle_mcp_rpc(
                 },
                 "serverInfo": {
                     "name": "forginator-mcp",
-                    "version": "0.2.0"
+                    "version": "0.3.0"
                 }
             }),
         )),
@@ -222,12 +245,42 @@ async fn dispatch_tool(
                 let packet = store.build_doc_ontology_packet(uid, doc_id).await?;
                 Ok(serde_json::to_value(packet).unwrap_or_default())
             } else {
+                let pkgs = store.list_packages(uid).await;
+                let wanted = args["package_id"].as_str().unwrap_or("game-studio");
+                let pkg = pkgs
+                    .iter()
+                    .find(|p| p.id == wanted)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        spec_core::game_studio_package()
+                    });
                 Ok(json!({
-                    "schema_version": "game-ontology-v1.0",
-                    "principle": "입력(기획 원문) -> 온톨로지 그래프(엔티티·관계·수식·명명 제약) -> 출력(Git 직행 금지 · 웹 OX 결재 안건)",
-                    "entity_graph": standard_game_ontology_graph()
+                    "schema_version": "spec-ontology-v2.0",
+                    "package_id": pkg.id,
+                    "package_name": pkg.name,
+                    "principle": "입력(기획 원문) -> 패키지 기준표(엔티티·관계·수치 제약) -> 출력(OX 검토 수정안)",
+                    "entity_graph": pkg.ontology_graph
                 }))
             }
+        }
+        "spec_list_packages" => {
+            let pkgs = store.list_packages(uid).await;
+            Ok(json!({
+                "package_count": pkgs.len(),
+                "packages": pkgs,
+                "sample_custom_package_format": serde_json::from_str::<Value>(&sample_custom_package_json()).unwrap_or_default()
+            }))
+        }
+        "spec_install_package" => {
+            let raw_pkg: SpecPackage = serde_json::from_value(args["package"].clone())
+                .map_err(|e| format!("SpecPackage JSON 형식 오류: {}", e))?;
+            let installed = store.install_custom_package(uid, raw_pkg).await?;
+            Ok(json!({
+                "status": "installed",
+                "package_id": installed.id,
+                "name": installed.name,
+                "templates_count": installed.templates.len()
+            }))
         }
         "spec_list_docs" => {
             let (docs, todos) = store.list_docs_and_todos(uid).await?;
@@ -238,6 +291,7 @@ async fn dispatch_tool(
                     let c = by_doc.get(&d.id).cloned().unwrap_or_default();
                     json!({
                         "id": d.id,
+                        "package_id": d.package_id,
                         "title": d.title,
                         "file_name": d.file_name,
                         "updated_at": d.updated_at,
@@ -276,10 +330,27 @@ async fn dispatch_tool(
                 }))
             }
         }
-        "spec_list_templates" => Ok(json!({
-            "templates": all_templates(),
-            "orthogonal_steampunk_asset_presets": victorian_factorio_presets()
-        })),
+        "spec_list_templates" => {
+            let pkgs = store.list_packages(uid).await;
+            if let Some(pid) = args["package_id"].as_str() {
+                let pkg = pkgs
+                    .into_iter()
+                    .find(|p| p.id == pid)
+                    .ok_or_else(|| "해당 package_id를 찾을 수 없습니다.".to_string())?;
+                Ok(json!({
+                    "package_id": pkg.id,
+                    "package_name": pkg.name,
+                    "templates": pkg.templates,
+                    "asset_presets": pkg.asset_presets
+                }))
+            } else {
+                Ok(json!({
+                    "packages": pkgs,
+                    "templates": all_templates(),
+                    "orthogonal_tile_asset_presets": orthogonal_tile_presets()
+                }))
+            }
+        }
         "spec_scan_mismatches" => {
             let (docs, todos) = store.list_docs_and_todos(uid).await?;
             let scan_docs = docs

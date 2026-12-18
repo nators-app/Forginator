@@ -42,12 +42,12 @@ pub struct AssetPromptParams {
 
 pub fn compose_asset_prompt(p: &AssetPromptParams) -> String {
     let projection = if p.projection.trim().is_empty() {
-        "Top-down high-angle front-facing orthogonal-oblique 2D game sprite sheet. Strictly axis-aligned north-south/east-west walls parallel to a square tile footprint (Factorio cabinet projection, NOT 45-degree rotated isometric, NOT diamond angle)"
+        "Top-down high-angle front-facing orthogonal-oblique 2D game sprite sheet. Strictly axis-aligned north-south/east-west walls parallel to a square tile footprint (classic 2D cabinet projection, NOT 45-degree rotated isometric, NOT diamond angle)"
     } else {
         p.projection.trim()
     };
     let style = if p.era_and_style.trim().is_empty() {
-        "Factorio meets 19th-century Victorian Industrial Revolution, gritty yet crisp hand-painted steampunk industrial aesthetic"
+        "classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution, gritty yet crisp hand-painted steampunk industrial aesthetic"
     } else {
         p.era_and_style.trim()
     };
@@ -73,6 +73,10 @@ pub fn compose_asset_prompt(p: &AssetPromptParams) -> String {
 }
 
 pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
+    orthogonal_tile_presets()
+}
+
+pub fn orthogonal_tile_presets() -> Vec<AssetPreset> {
     vec![
         AssetPreset {
             id: "vf-01-core-buildings".into(),
@@ -80,7 +84,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "핵심 생산 시설 5종 (RGBA 투명 스프라이트 시트)".into(),
             title_ko: "1시대 5대 기초 생산 건물 3x2 시트 (벌목장·광산·제련소·기계공방·조립동)".into(),
             tile_rule: "정북-정남 직교 캐비닛 투영 (45도 아이소메트릭 금지) · RGBA 알파 투명 · 건물별 사각 석재 패드".into(),
-            prompt_en: "Top-down high-angle front-facing orthogonal-oblique 2D game sprite sheet in the exact visual style of Factorio meets 19th-century Victorian Industrial Revolution. Strictly axis-aligned north-south/east-west building walls parallel to a square tile footprint (Factorio cabinet projection, NOT 45-degree rotated isometric, NOT diamond angle). Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Isolated on a transparent background with native RGBA alpha transparency, soft semi-transparent drop shadows, each building neatly contained on its own compact square stone-paved base pad for clean tile placement, no grid lines, no text labels, no watermarks. Five isolated factory buildings arranged in a clean 3x2 sprite sheet layout with generous even margins: 1) Woodcutter sawmill yard with stacked logs, slate-blue shed, circular saw table; 2) Open-pit Mine shaft with wooden headframe, vertical rail ramp, coal minecart; 3) Twin-smokestack Brick Smelter with glowing molten orange front hearth; 4) Slate-Blue Roof Mechanical Workshop with exposed rotating brass gear assembly; 5) Large Riveted Iron Assembly Hall with yellow overhead gantry crane arm.".into(),
+            prompt_en: "Top-down high-angle front-facing orthogonal-oblique 2D game sprite sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Strictly axis-aligned north-south/east-west building walls parallel to a square tile footprint (classic 2D cabinet projection, NOT 45-degree rotated isometric, NOT diamond angle). Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Isolated on a transparent background with native RGBA alpha transparency, soft semi-transparent drop shadows, each building neatly contained on its own compact square stone-paved base pad for clean tile placement, no grid lines, no text labels, no watermarks. Five isolated factory buildings arranged in a clean 3x2 sprite sheet layout with generous even margins: 1) Woodcutter sawmill yard with stacked logs, slate-blue shed, circular saw table; 2) Open-pit Mine shaft with wooden headframe, vertical rail ramp, coal minecart; 3) Twin-smokestack Brick Smelter with glowing molten orange front hearth; 4) Slate-Blue Roof Mechanical Workshop with exposed rotating brass gear assembly; 5) Large Riveted Iron Assembly Hall with yellow overhead gantry crane arm.".into(),
         },
         AssetPreset {
             id: "vf-02-env-workers-vfx".into(),
@@ -88,7 +92,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "지형 타일 · 작업자 5종 · 매연/전기 VFX".into(),
             title_ko: "자갈길·벽돌 육교·운하 타일 및 19세기 작업자 5종·연기·스파크 시트".into(),
             tile_rule: "정사각 타일 그리드 일치 카메라각 · 분리용 중성 석재/양피지 배경 · 라벨/워터마크 금지".into(),
-            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of Factorio meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Top-down environment tiles, bridges, workers & VFX sheet arranged cleanly: 5 miniature top-down 19th-century workers (blue-cap miner, overseer in coat, engineer, mechanic, crate carrier), modular cobblestone road tiles, brick-arched overpass bridge for belts/roads, stone canal/dock water edge tile, dark gray/amber chimney smoke plumes, and glowing cyan electric arc spark.".into(),
+            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Top-down environment tiles, bridges, workers & VFX sheet arranged cleanly: 5 miniature top-down 19th-century workers (blue-cap miner, overseer in coat, engineer, mechanic, crate carrier), modular cobblestone road tiles, brick-arched overpass bridge for belts/roads, stone canal/dock water edge tile, dark gray/amber chimney smoke plumes, and glowing cyan electric arc spark.".into(),
         },
         AssetPreset {
             id: "vf-03-ingame-hud-mockup".into(),
@@ -96,7 +100,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "16:9 인게임 화면 & 황동 HUD 프레임 목업".into(),
             title_ko: "인게임 플레이 뷰 + 상단 자원바·오염도 아날로그 게이지·황동 미니맵·6슬롯 빌드바".into(),
             tile_rule: "16:9 와이드 인게임 검증 스크린샷 · 주철/앤티크 황동 UI 프레임 · 송전탑 청록 동심원 반경".into(),
-            prompt_en: "Full 16:9 high-angle top-down in-game screenshot of a Factorio-style 19th-century Victorian Industrial Revolution tycoon game matching the uploaded reference UI layout: subtle weathered stone-and-earth square grid map, active top-down smelters with glowing orange ore belts, blue-roofed workshops, red/yellow/blue mechanical inserters, train track with steam locomotive, and power pylons with cyan concentric ripple rings. UI overlay in weathered dark iron & antique brass frames: top-center horizontal resource counter bar with warm parchment/dark slots and analog pollution dial gauge, top-right ornate circular brass minimap/compass, and bottom-center 6-slot riveted brass build toolbar with crisp isometric-style building icons.".into(),
+            prompt_en: "Full 16:9 high-angle top-down in-game screenshot of a classic 2D factory-automation 19th-century Victorian Industrial Revolution simulation game matching the uploaded reference UI layout: subtle weathered stone-and-earth square grid map, active top-down smelters with glowing orange ore belts, blue-roofed workshops, red/yellow/blue mechanical inserters, train track with steam locomotive, and power pylons with cyan concentric ripple rings. UI overlay in weathered dark iron & antique brass frames: top-center horizontal resource counter bar with warm parchment/dark slots and analog pollution dial gauge, top-right ornate circular brass minimap/compass, and bottom-center 6-slot riveted brass build toolbar with crisp isometric-style building icons.".into(),
         },
         AssetPreset {
             id: "vf-04-chemical-research".into(),
@@ -104,7 +108,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "3시대 화학 공정 · 유리돔 연구소 · 플라스크 벨트".into(),
             title_ko: "벽돌 화학공장·팔각 유리돔 연구소·크리스탈 조립기·3색 연구 플라스크 컨베이어".into(),
             tile_rule: "정사각 타일 그리드 정렬 · 녹색/청록 반응조 발광 대비 · 텍스트 라벨 금지".into(),
-            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of Factorio meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Top-down Victorian chemical processing & research buildings arranged neatly: Brick Chemical Plant with glowing green and cyan glass reaction vats and copper pipes, Octagonal Glass-Domed Research Laboratory glowing soft blue inside, Crystal/Component Assembly Machine with dual robotic arms, and straight conveyor belt segments carrying glowing red, green, and blue glass flasks.".into(),
+            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Top-down Victorian chemical processing & research buildings arranged neatly: Brick Chemical Plant with glowing green and cyan glass reaction vats and copper pipes, Octagonal Glass-Domed Research Laboratory glowing soft blue inside, Crystal/Component Assembly Machine with dual robotic arms, and straight conveyor belt segments carrying glowing red, green, and blue glass flasks.".into(),
         },
         AssetPreset {
             id: "vf-05-oil-piping-kit".into(),
@@ -112,7 +116,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "원유 시추 · 정유탑 · 동 파이프 모듈 키트".into(),
             title_ko: "원유 웅덩이 펌프잭·증류 정유탑·구리 저장탱크·직선/엘보/T자 배관·증기 화물트럭".into(),
             tile_rule: "직선/90도 엘보/T자 배관 타일 경계 정확 일치 · 중성 배경 분리형".into(),
-            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of Factorio meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Top-down 19th-century oil extraction & fluid piping kit arranged neatly: crude oil dark pool with mechanical wooden-and-iron Pumpjack rig, tall cylindrical Distillation Oil Refinery tower with smokestack, paired riveted Copper Fluid Storage Tanks, modular straight/elbow/T-junction copper & steel pipe segments, and a small vintage Victorian steam cargo truck.".into(),
+            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Top-down 19th-century oil extraction & fluid piping kit arranged neatly: crude oil dark pool with mechanical wooden-and-iron Pumpjack rig, tall cylindrical Distillation Oil Refinery tower with smokestack, paired riveted Copper Fluid Storage Tanks, modular straight/elbow/T-junction copper & steel pipe segments, and a small vintage Victorian steam cargo truck.".into(),
         },
         AssetPreset {
             id: "vf-06-cargo-items-4x3".into(),
@@ -120,7 +124,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "벨트 적재 화물 & 자원 아이콘 12종 (4x3 그리드)".into(),
             title_ko: "원목·석탄·철광석·구리광석·강철빔·철판·황동기어·회로·3색 플라스크·보급상자 12종".into(),
             tile_rule: "4x3 균등 배열 · 벨트 위 소형 축소 시에도 실루엣과 색상만으로 즉시 식별 가능해야 함".into(),
-            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of Factorio meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Clean 4x3 grid of 12 distinct top-down high-contrast factory cargo items & belt objects on light neutral slate background (no text): stacked timber logs, black coal lump, reddish iron ore, copper ore, riveted steel I-beam, steel plate stack, brass gear wheel, green circuit board tile, red chemical flask, green chemical flask, blue energy crystal flask, wooden supply crate.".into(),
+            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Clean 4x3 grid of 12 distinct top-down high-contrast factory cargo items & belt objects on light neutral slate background (no text): stacked timber logs, black coal lump, reddish iron ore, copper ore, riveted steel I-beam, steel plate stack, brass gear wheel, green circuit board tile, red chemical flask, green chemical flask, blue energy crystal flask, wooden supply crate.".into(),
         },
         AssetPreset {
             id: "vf-07-power-safety-tiers".into(),
@@ -128,7 +132,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "2~3시대 전력 · 방화벽 · 공기정화 돔 5종".into(),
             title_ko: "증기 보일러 발전소·송전탑(8셀 파동)·T1 방화벽 게이트·T2 재난 감시탑·T3 공기정화 돔".into(),
             tile_rule: "2주차 전력(반경 8셀) 및 매연 정화 시스템 직결 에셋 5종".into(),
-            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of Factorio meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Five isolated top-down industrial power & safety buildings arranged neatly on a subtle grid: 1) Twin-furnace Steam Boiler Power Plant with glowing orange fireboxes and thick copper steam manifold; 2) Wrought-iron Power Transmission Pylon radiating concentric translucent cyan-teal circular ripple rings; 3) Tier-1 Riveted Brick & Steel Firewall Barrier Gate; 4) Tier-2 Disaster Command Watchtower with brass siren & water tank; 5) Tier-3 Octagonal Glass-and-Copper Dome Air Purifier.".into(),
+            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Five isolated top-down industrial power & safety buildings arranged neatly on a subtle grid: 1) Twin-furnace Steam Boiler Power Plant with glowing orange fireboxes and thick copper steam manifold; 2) Wrought-iron Power Transmission Pylon radiating concentric translucent cyan-teal circular ripple rings; 3) Tier-1 Riveted Brick & Steel Firewall Barrier Gate; 4) Tier-2 Disaster Command Watchtower with brass siren & water tank; 5) Tier-3 Octagonal Glass-and-Copper Dome Air Purifier.".into(),
         },
         AssetPreset {
             id: "vf-08-logistics-belts-inserters".into(),
@@ -136,7 +140,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "자동화 물류 벨트 · 분배기 · 지하터널 · 3색 인서터".into(),
             title_ko: "직선/곡선 컨베이어·T자 황동 분배기·벽돌 지하벨트 입출구·3색 기계팔(황/청/적)·보관상자".into(),
             tile_rule: "타일 이음매 연속성 필수 · 기계팔 색상별 속도/사거리 구분(표준 노랑·고속 파랑·장거리 빨강)".into(),
-            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of Factorio meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Modular top-down factory automation logistics parts kit arranged neatly with spacing: straight industrial conveyor belt tiles, 90-degree curved conveyor belt, T-splitter brass-rimmed distribution box, brick-arched underground conveyor belt tunnel entrance and exit pair, 3 color-coded mechanical robotic inserter arms (yellow standard, blue fast, red long-handed), and riveted wooden/iron storage crates.".into(),
+            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Modular top-down factory automation logistics parts kit arranged neatly with spacing: straight industrial conveyor belt tiles, 90-degree curved conveyor belt, T-splitter brass-rimmed distribution box, brick-arched underground conveyor belt tunnel entrance and exit pair, 3 color-coded mechanical robotic inserter arms (yellow standard, blue fast, red long-handed), and riveted wooden/iron storage crates.".into(),
         },
         AssetPreset {
             id: "vf-09-railway-locomotive".into(),
@@ -144,7 +148,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "2시대 철도 선로 · 증기기관차 · 하역역 · 전차대".into(),
             title_ko: "직선/곡선 침목 철로·Y자 분기점·신호등·석탄 화차 증기기관차·하역 플랫폼·원형 전차대".into(),
             tile_rule: "선로 폭 및 분기 각도 모듈화 · 청색 고속 인서터 하역 플랫폼 일체형".into(),
-            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of Factorio meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Top-down 19th-century industrial railway & train station kit arranged cleanly: straight and curved wooden-tie iron rail tracks, Y-switch junction, red and green Victorian rail signal lights, detailed black-and-brass Steam Locomotive pulling coal hopper wagons, stone train unloading station platform with row of blue inserter arms, and a circular sunken brick-and-iron Railway Turntable.".into(),
+            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Top-down 19th-century industrial railway & train station kit arranged cleanly: straight and curved wooden-tie iron rail tracks, Y-switch junction, red and green Victorian rail signal lights, detailed black-and-brass Steam Locomotive pulling coal hopper wagons, stone train unloading station platform with row of blue inserter arms, and a circular sunken brick-and-iron Railway Turntable.".into(),
         },
         AssetPreset {
             id: "vf-10-buildings-row-strip".into(),
@@ -152,7 +156,7 @@ pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
             category: "기초 생산시설 5종 1열 비교 스트립 (실루엣 계층 검수용)".into(),
             title_ko: "벌목장·광산·제련소·기계공방·조립동 1열 나란히 배치 (높이·지붕색·화구 대비 검수)".into(),
             tile_rule: "1열 수평 정렬 · 티어 및 기능별 실루엣 계층(Silhouette Hierarchy) 육안 비교용".into(),
-            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of Factorio meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Five isolated top-down factory buildings arranged cleanly in a row with generous spacing: 1) Woodcutter sawmill yard with stacked logs, slate-blue shed, circular saw table; 2) Open-pit Mine shaft with wooden headframe, rail ramp, coal minecart; 3) Twin-smokestack Brick Smelter with glowing molten orange hearth; 4) Clean Slate-Blue Roof Mechanical Workshop with exposed rotating brass gear assembly; 5) Large Riveted Iron Assembly Hall with yellow overhead gantry crane arm.".into(),
+            prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Five isolated top-down factory buildings arranged cleanly in a row with generous spacing: 1) Woodcutter sawmill yard with stacked logs, slate-blue shed, circular saw table; 2) Open-pit Mine shaft with wooden headframe, rail ramp, coal minecart; 3) Twin-smokestack Brick Smelter with glowing molten orange hearth; 4) Clean Slate-Blue Roof Mechanical Workshop with exposed rotating brass gear assembly; 5) Large Riveted Iron Assembly Hall with yellow overhead gantry crane arm.".into(),
         },
     ]
 }
@@ -295,7 +299,7 @@ pub fn all_templates() -> Vec<SpecTemplate> {
         },
         SpecTemplate {
             id: "game-asset-pipeline".into(),
-            name: "05. 게임 에셋 파이프라인 & 빅토리안 팩토리오 프롬프트 10종".into(),
+            name: "05. 게임 에셋 파이프라인 & 직교 타일 프롬프트 10종".into(),
             role: "테크니컬 아티스트 · 아트 디렉터".into(),
             summary: "투영법(직교 캐비닛 vs 도트 정수배), 팔레트, 파일명(`<이름>_<가로>x<세로>_<장수>f.png`), 자리 표(Manifest), 10종 검증 프롬프트를 관리합니다.".into(),
             target_tokens: "4,000 ~ 10,000 토큰".into(),
@@ -305,7 +309,7 @@ pub fn all_templates() -> Vec<SpecTemplate> {
                     heading: "아트 바이블 5원칙 및 파일 명명·핫스왑 규격".into(),
                     prompt_hint: "45도 회전 아이소메트릭 혼입 금지, RGBA 알파 투명 배경, 낱장 해상도 접미사 규칙을 체크리스트로 고정합니다.".into(),
                     autocomplete: vec![
-                        "- [ ] AS-01 [P0] 모든 건물 벽면은 정북-정남/정동-정서 사각 타일 격자에 평행한 직교 캐비닛 투영(Factorio 방식)으로 통일하고 45도 다이아몬드 회전을 금지한다".into(),
+                        "- [ ] AS-01 [P0] 모든 건물 벽면은 정북-정남/정동-정서 사각 타일 격자에 평행한 직교 캐비닛 투영으로 통일하고 45도 다이아몬드 회전을 금지한다".into(),
                         "- [ ] AS-02 [P0] 파일명은 소문자 스네이크 케이스 끝에 `_${가로}x${세로}.png`(다중 프레임은 `_${장수}f.png`)를 붙이고 `asset_manifest.csv` 한 곳에서 관리한다".into(),
                         "- [ ] AS-06 [P1] 에셋 교체 시 옛 파일을 삭제하지 않고 버전 폴더에 보존하며 전후 비교 시트를 남긴다".into(),
                     ],
@@ -314,13 +318,13 @@ pub fn all_templates() -> Vec<SpecTemplate> {
                 TemplateField {
                     key: "asset_sheets".into(),
                     heading: "시트별 생성 목록 및 QA 검수 항목".into(),
-                    prompt_hint: "아래 빅토리안 팩토리오 10종 프리셋 버튼으로 프롬프트를 불러오거나 게임에 맞게 변형해 시트 단위로 검수합니다.".into(),
+                    prompt_hint: "아래 직교 타일 10종 예시에서 프롬프트를 불러오거나 프로젝트에 맞게 변형해 시트 단위로 점검합니다.".into(),
                     autocomplete: vec![
                         "- [ ] AS-09 [P0] 시트 01·10 기초 생산시설 5종(벌목장·광산·제련소·기계공방·조립동) RGBA 배경 분리 및 사각 석재 패드 정렬 확인".into(),
                         "- [ ] AS-10 [P0] 시트 06 벨트 화물 12종(4x3 그리드)을 인게임 최소 줌(50%)으로 축소해도 철광석·구리광석·석탄·3색 플라스크가 즉시 구분되는지 확인".into(),
                         "- [ ] AS-11 [P1] 시트 08 컨베이어 직선·90도 곡선·T자 분배기·지하터널 입출구를 연속 타일로 이어 붙였을 때 이음매 어긋남이 0px인지 확인".into(),
                     ],
-                    example: "하단 「에셋 프롬프트 조립기」에서 1~10번 프리셋(기초 건물 / 작업자·지형 / 16:9 인게임 HUD / 화학·연구소 / 석유·배관 / 화물 4x3 / 전력·방재 / 벨트·인서터 / 철도·기관차 / 1열 실루엣 비교)을 선택하면 검증된 영문 프롬프트가 자동 삽입됩니다.".into(),
+                    example: "하단 「타일 에셋 프롬프트 조합기」에서 1~10번 항목(기초 건물 / 작업자·지형 / 16:9 인게임 HUD / 화학·연구소 / 석유·배관 / 화물 4x3 / 전력·방재 / 벨트·인서터 / 철도·기관차 / 1열 실루엣 비교)을 고르면 영문 프롬프트가 본문에 들어갑니다.".into(),
                 },
             ],
         },
@@ -334,10 +338,10 @@ pub fn all_templates() -> Vec<SpecTemplate> {
                 TemplateField {
                     key: "authority_boundary".into(),
                     heading: "책임 범위 (MUST) · 단독 권한 (MAY) · 사전 결재 (MUST ASK)".into(),
-                    prompt_hint: "AI 에이전트가 임의로 넘어가면 안 되는 결재 관문을 `WHEN <상황> THE ROLE SHALL <멈추고 OX 상정>` 형식으로 적습니다.".into(),
+                    prompt_hint: "AI 에이전트가 임의로 넘어가면 안 되는 승인 단계를 `WHEN <상황> THE ROLE SHALL <멈추고 OX 수정안 등록>` 형식으로 적습니다.".into(),
                     autocomplete: vec![
                         "- [ ] RL-01 [P0] 모든 규범 문장은 MUST / MUST NOT / SHOULD / MAY로 적고 근거 옆에 `[Observed]` `[Inferred]` `[Assumed]` 태그를 붙인다".into(),
-                        "- [ ] RL-02 [P0] 타 직군 마스터 테이블 컬럼을 변경하거나 스코프를 늘리는 수정은 Git에 직접 커밋하지 않고 반드시 웹 OX 결재판에 보완안으로 먼저 상정한다(MUST ASK)".into(),
+                        "- [ ] RL-02 [P0] 타 직군 마스터 테이블 컬럼을 변경하거나 스코프를 늘리는 수정은 Git에 직접 커밋하지 않고 반드시 웹 OX 검토 화면에 수정안으로 먼저 올린다(MUST ASK)".into(),
                         "- [ ] RL-03 [P0] 필수 입력값이 비어 있으면 추측해 메우지 않고 `[NEEDS INPUT: 구체적 질문]`으로 표기해 미결 구역으로 올린다".into(),
                     ],
                     example: "- 단독 결정 가능(MAY): 오탈자 교정, 동일 수식 내 예시 표 추가, 문서 간 번호 불일치(`MM-xx`) 검출 리포트 생성\n- 승인 필수(MUST ASK): 코어 루프 단계 증감, DB CSV 컬럼 추가/삭제, 에셋 기본 타일 해상도 변경, Git 브랜치 반영".into(),

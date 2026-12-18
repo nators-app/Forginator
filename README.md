@@ -1,38 +1,44 @@
 # Forginator
 
-모바일과 웹 어디서나 게임 기획서(PRD · GDD · 마스터 데이터 표 · 에셋 프롬프트)를 양식대로 집필하고, 맥락 기억이 없는 AI라도 온톨로지 규칙으로 검토해 올린 보완안을 Git 커밋 전에 OX로 결재하는 순정 Rust 웹 공방이다.
+웹과 스마트폰에서 패키지 양식에 맞춰 기획서를 적고, 서버에 연결된 Gemini·Claude 두뇌가 패키지 기준표로 검토한 수정안을 Git에 올리기 전 OX로 골라 반영하는 순정 Rust 기반 폐쇄형 기획서 저장소 및 원격 MCP 서버다.
 
-요구사항과 스코프 경계는 [PRD.md](PRD.md), 회고록은 [retrospective.md](retrospective.md), 상세 기술 명세는 [docs/2_TECH_SPEC.md](docs/2_TECH_SPEC.md)에 정리되어 있다.
+게임 기획 패키지(`PRD · GDD · 데이터 표 · 타일 에셋 · 서버`)를 기본 탑재하고 있으며, 웹·앱 서비스 패키지와 일반 사업·프로젝트 패키지, 사용자 정의 `.json` 패키지를 교체하거나 추가해 모든 분야의 기획서 검토 MCP로 확장할 수 있다.
+
+요구사항과 범위 경계는 [PRD.md](PRD.md), 회고록은 [retrospective.md](retrospective.md), Gemini·Claude CLI 및 격리 환경 등록 절차는 [docs/AWS_BRAIN_CLI_SETUP.md](docs/AWS_BRAIN_CLI_SETUP.md), 진입 장벽 해소 및 상용 확장 연구는 [docs/ROADMAP_RESEARCH.md](docs/ROADMAP_RESEARCH.md)에 정리되어 있다.
 
 ---
 
 # 1. 배포 URL
 
-- **운영 도메인 (AWS 컨테이너 연결용):** `https://forgi.nators.app`
+- **운영 도메인 (AWS · Cloudflare 터널 연결):** `https://forgi.nators.app`
 - **헬스체크 경로:** `https://forgi.nators.app/healthz` (`200 ok`)
-- **원격 HTTP MCP 엔드포인트:** `https://forgi.nators.app/mcp` (서명된 `Bearer agw_...` 전용 터널 토큰 인증)
-- **로컬 즉시 실행 주소:** `http://localhost:3000` (외부 DB 없이 단일 바이너리로 즉시 기동)
+- **원격 HTTP MCP 엔드포인트:** `https://forgi.nators.app/mcp` (서명된 `Bearer agw_...` 전용 연결 열쇠 인증)
+- **로컬 및 자체 서버 실행 주소:** `http://localhost:3000` (외부 DB 없이 단일 바이너리로 즉시 기동)
 
 ---
 
 # 2. APP 소개
 
-### 왜 만들었나
-1. 밖에서 스마트폰으로 기획 아이디어가 떠올랐을 때 모바일 클로드·제미나이 앱에서는 로컬 `stdio` MCP 플러그인이 열리지 않는다.
-2. 새 대화방을 열거나 다른 에이전트를 부르면 기존에 정해 둔 투영법, 해상도 접미사(`_48x48.png`), CSV 컬럼 규칙을 잊고 기획서를 제멋대로 고친다.
-3. AI가 수정한 내용을 곧바로 Git 저장소에 밀어 넣으면 여러 문서(`PRD`, `GDD`, `DB 정의서`, `서버 PRD`, `ASSET`) 사이의 정합성이 깨진다.
+### 해결하는 문제
+1. 밖에서 스마트폰으로 기획서를 고치려 할 때 모바일 AI 앱에서는 로컬 `stdio` MCP 플러그인이 열리지 않는다.
+2. 새 대화방을 열거나 다른 AI를 부르면 이전에 정해 둔 투영 각도, 파일 해상도 접미사(`_48x48.png`), 테이블 컬럼 규칙, 반려 사유를 잊고 문서를 덮어쓴다.
+3. 공개 도메인이 연결된 개인 서버에 기획서를 둘 때 비인가 외부인이 경로나 API를 찔러 자료를 내려받지 못하도록 폐쇄형 잠금이 필요하다.
 
-### 핵심 구조 4가지
-- **순정 Rust 단일 바이너리 (`Axum` + `Rust WASM`):** 백엔드 서버, 원격 `/mcp` 커넥터, 로컬 PC CLI 워커, 브라우저 실시간 토큰 분석(`wasm32-unknown-unknown`)까지 단일 Rust 코드베이스로 묶어 가볍고 빠르게 돈다.
-- **사용자별 물리 격리 볼트 & 원자적 저장:** 무료 클라우드 DB의 용량 한도와 미사용 일시정지 문제를 없애기 위해 문서를 서버 볼륨(`DATA_DIR`)의 계정별 격리 파일에 SHA-256 체크섬 검증 후 원자적 교체로 저장한다. 인증은 600,000회 PBKDF2-HMAC-SHA256 자체 보안 인증을 기본 제공하며, 필요 시 Supabase Auth를 계정 신원 확인 방패로만 선택 연결할 수 있다.
-- **무맥락 온톨로지 두뇌 패킷 (`입력 -> 규칙 -> 출력`) & 3중 하이브리드 실행:** 이전 대화를 모르는 어떤 AI라도 동일한 기준으로 불일치(`MM-xx`)와 누락을 잡도록 엔티티 관계 그래프와 출력 계약을 한 패킷으로 묶는다. ① 집 PC가 켜져 있으면 `forginator local-worker`가 아웃바운드 폴링으로 로컬 CLI를 호출하고, ② 밖에서는 AWS 서버 메모리 환경변수 API 키(클라이언트 노출 0바이트)로 즉시 돌며, ③ 키가 없어도 내장 순정 Rust 온톨로지 규칙 엔진이 즉시 보완안을 만든다.
-- **Git 직행 금지 · 웹 OX 보완 결재판:** AI가 낸 수정안은 `기존 원문 vs 보완안` 대조 카드로 올라오며, 작가가 전 항목 `O 승인`을 마쳐야만 원문에 반영되고 `Git-Ready` 마크다운 반출이 열린다.
+### 핵심 구조 5가지
+- **교체 가능한 도메인 기획 패키지 (`SpecPackage`):** 게임 기획 패키지, 웹·앱 서비스 패키지, 일반 사업·프로젝트 패키지를 즉시 전환할 수 있고, 다른 분야의 양식과 기준표를 `.json` 패키지로 등록하면 화면 양식과 AI 검토 기준이 함께 바뀐다.
+- **폐쇄형 인증 잠금 및 경로 다운로드 원천 차단:** 기본 데모 계정을 두지 않으며, 설치 후 첫 오너 계정이 등록되는 즉시 외부 임의 가입이 자동 잠금된다. `/.env`, `/.git`, `/data`, `*.exe`, `*.toml` 등 서버 파일 탐색 요청은 인증 전 미들웨어에서 `403 Forbidden`으로 차단된다.
+- **Gemini · Claude 3단 두뇌 선택기 (CLI & API 겸용):**
+  - **대분류:** `Gemini` 또는 `Claude`
+  - **중분류:** 계열별 세부 모델 (`Gemini 3.1 Pro / 3 Flash / 2.5 Pro / 2.5 Flash` · `Claude Opus 4.6 / Sonnet 4.6 / OpusPlan / Haiku 4.5`)
+  - **소분류:** 추론 강도 (`Low / Middle / High`, Claude 선택 시 `Extreme(xhigh · ultrathink)` 및 `Max(32k Thinking)` 지원)
+- **Git 직행 금지 · OX 수정안 검토:** AI가 제안한 내용은 `기존 원문 vs 제안된 수정안` 대조 카드로 올라오며, `O 승인`한 항목만 원문에 반영되고 `X 반려` 메모는 다음 검토에서 재제안 금지 기준으로 전달된다.
+- **스마트폰 좁은 화면(360~390px) 최적화:** 모바일에서는 긴 좌측 사이드바 대신 상단 압축 문서 선택 바와 하단 고정 4탭 바, `16px` 입력(자동 줌 방지), `50:50` 엄지 승인·반려 버튼으로 전환된다.
 
 ---
 
 # 3. APP 사용 방법
 
-### 로컬에서 바로 실행하기
+### 로컬 또는 개인 서버에서 바로 실행하기
 
 필요한 도구: Rust (`cargo`, `wasm32-unknown-unknown` 타깃)
 
@@ -42,31 +48,36 @@ cargo build --release -p spec-wasm --target wasm32-unknown-unknown
 cargo run --release -p spec-server
 ```
 
-브라우저에서 `http://localhost:3000`을 열면 기본 테스트 계정(`author@forgi.local` / `forginator1234`) 또는 신규 회원가입으로 바로 시작할 수 있다.
+브라우저에서 `http://localhost:3000`을 열고 첫 오너 이메일과 비밀번호(8자 이상)를 등록하면 즉시 외부 가입이 잠긴 본인 전용 저장소가 열린다. 운영 서버에 Gemini·Claude CLI 및 API 키를 격리 등록하는 절차는 [docs/AWS_BRAIN_CLI_SETUP.md](docs/AWS_BRAIN_CLI_SETUP.md)를 따른다.
 
-### 단계별 작동 화면 (시연 흐름)
+### 단계별 작동 화면
 
-#### ① 로그인 및 제도판 워크벤치 진입
-이메일·비밀번호 인증을 통과하면 `HttpOnly; SameSite=Strict` 서명 세션이 발급되고 본인 볼트만 열린다. 우측 상단 버튼으로 제도판 라이트 테마와 단조실 다크 테마를 전환할 수 있다.
+#### ① 폐쇄형 로그인 · 초기 오너 등록 화면
+첫 오너 등록 후 외부 가입이 자동 차단되며, 인증 쿠키(`HttpOnly; SameSite=Strict`) 없이는 어떤 기획 문서나 패키지 데이터도 내려받을 수 없다.
 
-![로그인 화면](screenshots/forgi-1-login.png)
+![로그인 및 폐쇄형 인증 화면](screenshots/forgi-1-login.png)
 
-#### ② 양식 기반 기획서 집필 & 클린룸 직교 에셋 프롬프트 조립
-6종 게임 기획 양식(게임 PD PRD, GDD 전투·적 AI, 10종 CSV DB 정의서, 서버·기술 PRD, 에셋 파이프라인, 역할 PRD)을 고르고 자동완성 문구와 예시보기로 4,000~10,000토큰 초안을 작성한다. 타이핑할 때마다 순정 Rust WASM이 실시간 토큰 구간을 계산한다.
+#### ② 패키지 선택 기반 기획서 작성 & 타일 에셋 프롬프트 조합
+게임·웹 서비스·일반 사업 패키지를 바꾸거나 새 `.json` 패키지를 추가해 초안을 작성한다. 타이핑할 때마다 순정 Rust WASM이 실시간 토큰 분량을 계산한다.
 
-![양식 집필 및 에셋 프롬프트 빌더](screenshots/forgi-2-authoring.png)
+![패키지 기반 기획서 작성 화면](screenshots/forgi-2-authoring.png)
 
-#### ③ 문서 폴더 · 검토/미결 체크리스트 관리
-저장하거나 업로드한 `.md` 기획서에서 요구사항 코드(`LP-01`, `SV-01`, `TC-08`, `MM-06` 등)와 검토·미결 항목이 자동 분류된다. 항목마다 완료 체크와 결정 주석을 남길 수 있다.
+#### ③ 내 기획 문서 · 검토/미결 체크리스트 관리
+저장하거나 불러온 `.md` 문서에서 요구사항 코드(`LP-01`, `SV-01`, `UX-01` 등)와 미결 질문이 자동 분류되며 항목별 메모를 남길 수 있다.
 
-![문서 폴더 및 체크리스트](screenshots/forgi-3-checklist.png)
+![문서 및 체크리스트 화면](screenshots/forgi-3-checklist.png)
 
-#### ④ Git 반영 전 OX 보완 결재판 & 원격 MCP 터널
-온톨로지 검토를 실행하면 `기존 원문`과 `보완안`, `승인 시 변화`가 카드로 올라온다. `O 승인`을 누르면 반영되고 `X 반려`를 누르면 작가의 말과 함께 재작성 지시가 기록된다. 원격 MCP 탭에서는 캡차 없이 외부 CLI·1시간 예약작업과 직결되는 `agw_...` 터널 열쇠를 발급하고 내장 MCP 도구 9종을 즉시 시험할 수 있다.
+#### ④ Gemini · Claude 3단 두뇌 선택 & OX 수정안 검토
+대분류(`Gemini` / `Claude`), 중분류(세부 모델), 소분류(`Low ~ Max`)를 골라 서버 격리 두뇌 또는 내 PC 워커로 검토를 실행하고 항목마다 `O 승인` / `X 반려`를 결정한다.
 
-![OX 보완 결재판](screenshots/forgi-4-ox-desk.png)
+![3단 두뇌 선택 및 OX 수정안 검토 화면](screenshots/forgi-4-ox-desk.png)
 
-![원격 MCP 커넥터 및 도구 콘솔](screenshots/forgi-5-mcp-console.png)
+#### ⑤ 원격 HTTP MCP 연결 및 스마트폰 모바일 화면
+전용 연결 열쇠(`agw_...`)로 캡차 없이 `/mcp` 도구 11종을 호출할 수 있으며, 좁은 스마트폰 화면에서도 하단 4탭 바와 상단 문서 선택 바로 한 손 조작이 가능하다.
+
+![원격 MCP 연결 및 도구 실행 콘솔](screenshots/forgi-5-mcp-console.png)
+
+![스마트폰 375px 모바일 반응형 화면](screenshots/forgi-6-mobile.png)
 
 ---
 
@@ -75,24 +86,22 @@ cargo run --release -p spec-server
 ```text
 Forginator/
 ├── Cargo.toml                     # 순정 Rust 워크스페이스 정의
-├── Dockerfile                     # AWS 컨테이너 배포용 멀티스테이지 빌드
-├── .env.example                   # 서버 전용 환경변수 예시 (.env 는 Git 제외)
+├── Dockerfile                     # 멀티스테이지 컨테이너 빌드 (비특권 유저 · 폐쇄형 기본값)
+├── .env.example                   # 서버 외부 격리 환경파일 템플릿 (.env 는 Git 제외)
 ├── PRD.md                         # 제품 요구사항 정의서 및 검증 기록
 ├── README.md                      # 서비스 소개, 실행법, 화면 시연, 구조 안내
-├── retrospective.md               # 프로젝트 회고록 (스코프 컷·규율·리스크)
+├── retrospective.md               # 프로젝트 회고록
 ├── CLAUDE.md                      # 에이전트 공통 작업 및 보안 규약
 ├── crates/
-│   ├── spec-core/                 # 온톨로지 그래프, 파서, 불일치 스캐너, 양식·에셋 레시피
+│   ├── spec-core/                 # 범용 기획 패키지(SpecPackage), 기준표 패킷, 파서, 양식·에셋 레시피
 │   ├── spec-wasm/                 # 브라우저 실시간 토큰·구역 분석 순정 Rust WASM 모듈
-│   └── spec-server/               # Axum 웹 서버, 60만 회 PBKDF2 인증, 원자적 볼트, /mcp, 로컬 워커
+│   └── spec-server/               # Axum 서버, 경로 차단 가드, Gemini/Claude CLI·API 두뇌, /mcp
 ├── docs/
-│   ├── README.md                  # 사전 계획 문서 인덱스
-│   ├── 1_PRD.md                   # 기획 배경 및 v1/v2 범위 명세
-│   ├── 2_TECH_SPEC.md             # 순정 Rust 아키텍처 및 보안 8대 설계
-│   ├── 3_WORK_UNITS.md            # 모듈 단위(M1~M5) 분할 및 검증 기준
-│   ├── 4_FINAL_CHECKLIST.md       # 정상 동작·예외·권한·보안 최종 체크리스트
-│   ├── AWS_DEPLOY_FORGI.md        # forgi.nators.app AWS 배포 인계서
-│   └── ORTHOGONAL_ASSET_RECIPES.md# 클린룸 직교 타일 에셋 10종 구조 프롬프트 규격
+│   ├── AWS_BRAIN_CLI_SETUP.md     # 서버 외부 키 격리 및 Gemini · Claude CLI/API 등록 절차
+│   ├── ROADMAP_RESEARCH.md        # 진입 장벽 해소·상용 확장 4대 대안 및 6대 기술 고도화 연구
+│   ├── AWS_DEPLOY_FORGI.md        # forgi.nators.app 배포 인계 안내
+│   ├── ORTHOGONAL_ASSET_RECIPES.md# 직교 타일 에셋 10종 구조 프롬프트 규격
+│   └── 1_PRD.md ~ 4_FINAL_CHECKLIST.md
 ├── prd-checklist/                 # 검증용 샘플 기획 체크리스트 데이터
-└── screenshots/                   # 실제 구동 화면 캡처 5종
+└── screenshots/                   # 데스크톱 및 모바일 실구동 화면 캡처 6종
 ```

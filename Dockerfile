@@ -1,10 +1,10 @@
-# Multi-stage Pure Rust Container Build for AWS (App Runner / Lightsail / ECS -> forgi.nators.app)
+# Multi-stage Pure Rust Container Build for Closed Spec Vault (AWS / VPS / Local -> forgi.nators.app)
 FROM rust:1.85-bookworm AS builder
 WORKDIR /build
 
 RUN rustup target add wasm32-unknown-unknown
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
 RUN cargo build --release -p spec-wasm --target wasm32-unknown-unknown \
@@ -22,6 +22,7 @@ RUN mkdir -p /app/data && chown -R forgi:forgi /app
 USER forgi
 ENV PORT=3000
 ENV DATA_DIR=/app/data
+ENV ALLOW_SIGNUP=false
 EXPOSE 3000
 
 CMD ["forginator"]

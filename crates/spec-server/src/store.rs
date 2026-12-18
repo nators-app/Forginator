@@ -1,3 +1,4 @@
+use crate::ai_brain::BrainProfileReq;
 use crate::tunnel_seal::{open_tunnel_token, seal_tunnel_token, AgentTunnelClaims};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
@@ -8,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spec_core::{
-    build_ontology_packet, embed_ox_proposals, estimate_tokens, extract_ox_proposals, item_key,
-    parse_prd, strip_embedded_ox, to_markdown, DocForScan, ItemKind, OntologyPacket, OxDecision,
-    OxProposal, ParsedItem,
+    build_ontology_packet_for_package, builtin_packages, embed_ox_proposals, estimate_tokens,
+    extract_ox_proposals, game_studio_package, item_key, parse_prd, strip_embedded_ox, to_markdown,
+    validate_custom_package, DocForScan, ItemKind, OntologyPacket, OxDecision, OxProposal,
+    ParsedItem, SpecPackage,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,10 +45,16 @@ pub struct DocCounts {
 pub struct DocRecord {
     pub id: i64,
     pub user_id: String,
+    #[serde(default = "default_doc_package_id")]
+    pub package_id: String,
     pub title: String,
     pub file_name: Option<String>,
     pub source_md: String,
     pub updated_at: String,
+}
+
+fn default_doc_package_id() -> String {
+    "game-studio".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +88,8 @@ pub struct CliReviewJob {
     pub doc_id: i64,
     pub doc_title: String,
     pub status: CliJobStatus,
+    #[serde(default)]
+    pub brain_profile: BrainProfileReq,
     pub packet: OntologyPacket,
     pub created_at: String,
     pub updated_at: String,
@@ -102,6 +112,16 @@ struct UserVault {
     next_todo_id: i64,
     docs: Vec<DocRecord>,
     todos: Vec<TodoRecord>,
+    #[serde(default)]
+    custom_packages: Vec<SpecPackage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthGateStatus {
+    pub setup_required: bool,
+    pub signup_open: bool,
+    pub closed_vault_locked: bool,
+    pub auth_mode: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +139,8 @@ pub struct AppStore {
     pub supabase_auth_url: Option<String>,
     pub supabase_anon_key: Option<String>,
     pub session_secret: Vec<u8>,
+    pub allow_multi_signup: bool,
+    pub pinned_owner_email: Option<String>,
     data_dir: PathBuf,
     accounts: Arc<RwLock<HashMap<String, StoredAccount>>>,
     vaults: Arc<RwLock<HashMap<String, UserVault>>>,
@@ -133,8 +155,30 @@ impl AppStore {
         session_secret: Vec<u8>,
         data_dir: PathBuf,
     ) -> Self {
+        let allow_multi_signup = std::env::var("ALLOW_SIGNUP")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self::new_with_policy(
+            supabase_auth_url,
+            supabase_anon_key,
+            session_secret,
+            data_dir,
+            allow_multi_signup,
+        )
+        .await
+    }
+
+    pub async fn new_with_policy(
+        supabase_auth_url: Option<String>,
+        supabase_anon_key: Option<String>,
+        session_secret: Vec<u8>,
+        data_dir: PathBuf,
+        allow_multi_signup: bool,
+    ) -> Self {
         let users_dir = data_dir.join("users");
+        let packages_dir = data_dir.join("packages");
         let _ = tokio::fs::create_dir_all(&users_dir).await;
+        let _ = tokio::fs::create_dir_all(&packages_dir).await;
 
         let accounts_path = data_dir.join("accounts.json");
         let mut accounts_map: HashMap<String, StoredAccount> =
@@ -142,30 +186,61 @@ impl AppStore {
                 .await
                 .unwrap_or_default();
 
-        if accounts_map.is_empty() {
-            let demo = create_stored_account("author@forgi.local", "forginator1234", "author-main");
-            accounts_map.insert("author@forgi.local".into(), demo);
-            let _ = atomic_write_verified_json(&accounts_path, &accounts_map).await;
+        // 예측 가능한 기본 데모 계정 시드를 생성하지 않고,
+        // 서버 환경변수(OWNER_EMAIL + OWNER_INITIAL_PASSWORD)가 주어진 경우에만 오너 계정을 자동 생성합니다.
+        let pinned_owner_email = std::env::var("OWNER_EMAIL")
+            .ok()
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| e.contains('@'));
+        if let (Some(owner_em), Ok(owner_pw)) = (
+            &pinned_owner_email,
+            std::env::var("OWNER_INITIAL_PASSWORD"),
+        ) {
+            if owner_pw.chars().count() >= 8 && !accounts_map.contains_key(owner_em) {
+                let uid = format!("owner-{}", &sha256_hex(owner_em)[..16]);
+                let acc = create_stored_account(owner_em, &owner_pw, &uid);
+                accounts_map.insert(owner_em.clone(), acc);
+                let _ = atomic_write_verified_json(&accounts_path, &accounts_map).await;
+            }
         }
 
-        let store = Self {
+        Self {
             http: Client::builder()
-                .timeout(std::time::Duration::from_secs(45))
+                .timeout(std::time::Duration::from_secs(90))
                 .build()
                 .unwrap_or_default(),
             supabase_auth_url: supabase_auth_url.filter(|s| !s.trim().is_empty()),
             supabase_anon_key: supabase_anon_key.filter(|s| !s.trim().is_empty()),
             session_secret,
+            allow_multi_signup,
+            pinned_owner_email,
             data_dir,
             accounts: Arc::new(RwLock::new(accounts_map)),
             vaults: Arc::new(RwLock::new(HashMap::new())),
             jobs: Arc::new(RwLock::new(Vec::new())),
             login_failures: Arc::new(RwLock::new(HashMap::new())),
-        };
+        }
+    }
 
-        // 기본 작가 볼트 초기화 확인
-        let _ = store.ensure_user_vault("author-main").await;
-        store
+    pub async fn auth_gate_status(&self) -> AuthGateStatus {
+        if self.is_supabase_auth_shield() {
+            let open = self.allow_multi_signup;
+            return AuthGateStatus {
+                setup_required: false,
+                signup_open: open,
+                closed_vault_locked: !open,
+                auth_mode: "supabase-auth-shield",
+            };
+        }
+        let cnt = self.accounts.read().await.len();
+        let setup_required = cnt == 0;
+        let signup_open = setup_required || self.allow_multi_signup;
+        AuthGateStatus {
+            setup_required,
+            signup_open,
+            closed_vault_locked: !signup_open,
+            auth_mode: "pure-rust-pbkdf2",
+        }
     }
 
     pub fn is_supabase_auth_shield(&self) -> bool {
@@ -263,6 +338,14 @@ impl AppStore {
         if norm_email.is_empty() || password.is_empty() {
             return Err("이메일과 비밀번호를 모두 입력해 주세요.".into());
         }
+        if !self.allow_multi_signup {
+            if let Some(pinned) = &self.pinned_owner_email {
+                if &norm_email != pinned {
+                    self.record_auth_failure(client_key).await;
+                    return Err("폐쇄형 저장소입니다. 등록된 오너 계정으로만 로그인할 수 있습니다.".into());
+                }
+            }
+        }
 
         // 1) Supabase Auth-Only Shield (설정된 경우 계정 신원 검증만 위임, 데이터는 AWS 로컬 볼트 사용)
         if let (Some(url), Some(anon)) = (&self.supabase_auth_url, &self.supabase_anon_key) {
@@ -308,7 +391,7 @@ impl AppStore {
         };
         let Some(acc) = acc_opt else {
             self.record_auth_failure(client_key).await;
-            return Err("등록되지 않은 이메일이거나 비밀번호가 맞지 않습니다. 처음이라면 회원가입을 눌러 주세요.".into());
+            return Err("등록되지 않은 이메일이거나 비밀번호가 맞지 않습니다.".into());
         };
         if !verify_password(password, &acc.salt_b64, &acc.pbkdf2_b64) {
             self.record_auth_failure(client_key).await;
@@ -339,8 +422,19 @@ impl AppStore {
         if password.chars().count() < 8 {
             return Err("비밀번호는 8자 이상으로 설정해 주세요.".into());
         }
+        if !self.allow_multi_signup {
+            if let Some(pinned) = &self.pinned_owner_email {
+                if &norm_email != pinned {
+                    self.record_auth_failure(client_key).await;
+                    return Err("폐쇄형 저장소입니다. 지정된 오너 계정만 등록할 수 있습니다.".into());
+                }
+            }
+        }
 
         if let (Some(url), Some(anon)) = (&self.supabase_auth_url, &self.supabase_anon_key) {
+            if !self.allow_multi_signup {
+                return Err("폐쇄형 기획서 저장소입니다. 외부 임의 가입이 잠겨 있습니다.".into());
+            }
             let endpoint = format!("{}/auth/v1/signup", url.trim_end_matches('/'));
             let resp = self
                 .http
@@ -380,8 +474,12 @@ impl AppStore {
         }
 
         let mut guard = self.accounts.write().await;
+        if !self.allow_multi_signup && !guard.is_empty() {
+            self.record_auth_failure(client_key).await;
+            return Err("폐쇄형 기획서 저장소입니다. 오너 계정이 이미 등록되어 외부 가입이 잠겨 있습니다.".into());
+        }
         if guard.contains_key(&norm_email) {
-            return Err("이미 가입된 이메일입니다. 로그인 버튼을 눌러 주세요.".into());
+            return Err("이미 등록된 이메일입니다. 로그인 버튼을 눌러 주세요.".into());
         }
         let uid = format!("usr-{}", &sha256_hex(&format!("{}:{}", norm_email, Utc::now().timestamp_nanos_opt().unwrap_or(0)))[..16]);
         let acc = create_stored_account(&norm_email, password, &uid);
@@ -399,8 +497,55 @@ impl AppStore {
                 session_cookie: cookie,
                 auth_provider: "pure-rust-pbkdf2",
             }),
-            "순정 Rust 보안 계정이 생성되었습니다.".into(),
+            "초기 오너 계정이 등록되었으며 외부 임의 가입이 자동 잠금되었습니다.".into(),
         ))
+    }
+
+    pub async fn list_packages(&self, uid: &str) -> Vec<SpecPackage> {
+        let mut pkgs = builtin_packages();
+        let pkg_dir = self.data_dir.join("packages");
+        if let Ok(mut rd) = tokio::fs::read_dir(&pkg_dir).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                if entry.path().extension().and_then(|s| s.to_str()) == Some("json") {
+                    if let Ok(bytes) = tokio::fs::read(entry.path()).await {
+                        if let Ok(parsed) = serde_json::from_slice::<SpecPackage>(&bytes) {
+                            if let Ok(valid) = validate_custom_package(parsed) {
+                                if let Some(pos) = pkgs.iter().position(|x| x.id == valid.id) {
+                                    pkgs[pos] = valid;
+                                } else {
+                                    pkgs.push(valid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let vault = self.ensure_user_vault(uid).await;
+        for custom in vault.custom_packages {
+            if let Some(pos) = pkgs.iter().position(|x| x.id == custom.id) {
+                pkgs[pos] = custom;
+            } else {
+                pkgs.push(custom);
+            }
+        }
+        pkgs
+    }
+
+    pub async fn install_custom_package(
+        &self,
+        uid: &str,
+        raw_pkg: SpecPackage,
+    ) -> Result<SpecPackage, String> {
+        let valid = validate_custom_package(raw_pkg)?;
+        let mut vault = self.ensure_user_vault(uid).await;
+        if let Some(pos) = vault.custom_packages.iter().position(|x| x.id == valid.id) {
+            vault.custom_packages[pos] = valid.clone();
+        } else {
+            vault.custom_packages.push(valid.clone());
+        }
+        self.save_user_vault(uid, vault).await?;
+        Ok(valid)
     }
 
     pub fn verify_session_token(&self, token: &str) -> Result<(String, String), String> {
@@ -430,12 +575,26 @@ impl AppStore {
         file_name: Option<String>,
         raw_markdown: &str,
     ) -> Result<(DocRecord, usize, usize), String> {
+        self.upsert_prd_markdown_with_package(uid, file_name, raw_markdown, None)
+            .await
+    }
+
+    pub async fn upsert_prd_markdown_with_package(
+        &self,
+        uid: &str,
+        file_name: Option<String>,
+        raw_markdown: &str,
+        package_id: Option<String>,
+    ) -> Result<(DocRecord, usize, usize), String> {
         let (clean_input, incoming_ox) = extract_ox_proposals(raw_markdown);
         let parsed = parse_prd(
             &clean_input,
-            file_name.as_deref().unwrap_or("새 게임 기획 문서"),
+            file_name.as_deref().unwrap_or("새 기획 문서"),
         );
         let now = Utc::now().to_rfc3339();
+        let pkg_clean = package_id
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
 
         let mut vault = self.ensure_user_vault(uid).await;
         let doc_idx = vault.docs.iter().position(|d| d.title == parsed.title);
@@ -451,6 +610,9 @@ impl AppStore {
             }
             vault.docs[idx].source_md = embed_ox_proposals(&clean_input, &prev_ox);
             vault.docs[idx].updated_at = now.clone();
+            if let Some(pk) = pkg_clean {
+                vault.docs[idx].package_id = pk;
+            }
             if file_name.is_some() {
                 vault.docs[idx].file_name = file_name;
             }
@@ -461,6 +623,7 @@ impl AppStore {
             let rec = DocRecord {
                 id,
                 user_id: uid.to_string(),
+                package_id: pkg_clean.unwrap_or_else(default_doc_package_id),
                 title: parsed.title.clone(),
                 file_name,
                 source_md: embed_ox_proposals(&clean_input, &incoming_ox),
@@ -667,15 +830,34 @@ impl AppStore {
     }
 
     pub async fn build_doc_ontology_packet(&self, uid: &str, doc_id: i64) -> Result<OntologyPacket, String> {
+        let packages = self.list_packages(uid).await;
         let (docs, todos) = self.list_docs_and_todos(uid).await?;
         let target = docs
             .iter()
             .find(|d| d.id == doc_id)
             .ok_or_else(|| "대상 문서를 찾을 수 없습니다.".to_string())?;
-        let target_clean = strip_embedded_ox(&target.source_md);
+        let (target_clean, ox_list) = extract_ox_proposals(&target.source_md);
+        let rejected_notes = ox_list
+            .iter()
+            .flat_map(|p| p.items.iter())
+            .filter(|it| it.decision == OxDecision::Rejected)
+            .map(|it| {
+                if let Some(note) = &it.author_note {
+                    format!("{} — 작가 메모: {}", it.summary, note)
+                } else {
+                    it.summary.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let active_pkg = packages
+            .into_iter()
+            .find(|p| p.id == target.package_id)
+            .unwrap_or_else(game_studio_package);
 
         let scan_docs = docs
             .iter()
+            .filter(|d| d.package_id == target.package_id)
             .map(|d| DocForScan {
                 title: d.title.clone(),
                 source_md: strip_embedded_ox(&d.source_md),
@@ -687,11 +869,13 @@ impl AppStore {
             })
             .collect::<Vec<_>>();
 
-        Ok(build_ontology_packet(
+        Ok(build_ontology_packet_for_package(
             target.id,
             &target.title,
             &target_clean,
             &scan_docs,
+            &active_pkg,
+            &rejected_notes,
         ))
     }
 
@@ -721,7 +905,12 @@ impl AppStore {
     }
 
     // ── Outbound Local PC CLI Worker Queue ───────────────────────
-    pub async fn enqueue_cli_job(&self, uid: &str, doc_id: i64) -> Result<CliReviewJob, String> {
+    pub async fn enqueue_cli_job(
+        &self,
+        uid: &str,
+        doc_id: i64,
+        brain_profile: BrainProfileReq,
+    ) -> Result<CliReviewJob, String> {
         let packet = self.build_doc_ontology_packet(uid, doc_id).await?;
         let now = Utc::now().to_rfc3339();
         let job = CliReviewJob {
@@ -730,11 +919,12 @@ impl AppStore {
             doc_id,
             doc_title: packet.target_doc_title.clone(),
             status: CliJobStatus::Queued,
+            brain_profile,
             packet,
             created_at: now.clone(),
             updated_at: now,
             result_proposal_id: None,
-            message: Some("내 PC 로컬 CLI 워커 수신 대기 중".into()),
+            message: Some("내 PC 워커 수신 대기 중".into()),
         };
         let mut q = self.jobs.write().await;
         q.insert(0, job.clone());
@@ -778,7 +968,7 @@ impl AppStore {
         if let Some(pid) = saved_prop_id {
             job.status = CliJobStatus::Completed;
             job.result_proposal_id = Some(pid);
-            job.message = Some("로컬 CLI 검토 완료 · OX 결재판에 보완안 등록됨".into());
+            job.message = Some("로컬 CLI 검토 완료 · OX 검토 화면에 수정안 등록됨".into());
         } else {
             job.status = CliJobStatus::Failed;
             job.message = Some(err_msg.unwrap_or_else(|| "CLI 실행 오류".into()));
@@ -966,9 +1156,9 @@ async fn read_verified_json<T: for<'de> Deserialize<'de> + Serialize>(path: &Pat
 
 // ── Clean-Room Default Presets (제3자 고유 저작물 명칭·이미지 무인용 원칙 적용) ──
 pub fn cleanroom_orthogonal_factory_preset_md() -> String {
-    r#"# 직교 타일 자동화 시뮬레이션 표준 프리셋 (PRD · GDD · ASSET)
+    r#"# 직교 타일 자동화 시뮬레이션 표준 예시 (PRD · GDD · ASSET)
 
-제3자 저작물 이미지나 고유 명칭을 인용하지 않고, 정방형 타일 건설·물류 자동화 장르에서 기획서와 에셋 생성 프롬프트의 시각·수치 일관성을 유지하는 구조적 온톨로지 프리셋입니다.
+제3자 저작물 이미지나 고유 명칭을 인용하지 않고, 정방형 타일 건설·물류 자동화 장르에서 기획서와 에셋 생성 프롬프트의 시각·수치 일관성을 유지하는 구조 예시입니다.
 
 ## 코어 루프 및 단계별 수치 구조
 
@@ -1015,8 +1205,8 @@ fn seeded_cleanroom_vault(uid: &str) -> UserVault {
     let sample_ox = OxProposal {
         proposal_id: "ox-seed-01".into(),
         doc_id: 1,
-        doc_title: "직교 타일 자동화 시뮬레이션 표준 프리셋 (PRD · GDD · ASSET)".into(),
-        agent_name: "Forginator Ontology Engine".into(),
+        doc_title: "직교 타일 자동화 시뮬레이션 표준 예시 (PRD · GDD · ASSET)".into(),
+        agent_name: "내장 기준표 검토 (게임 기획 패키지)".into(),
         created_at: now.clone(),
         proposed_full_md: None,
         items: vec![
@@ -1080,7 +1270,8 @@ fn seeded_cleanroom_vault(uid: &str) -> UserVault {
             DocRecord {
                 id: 1,
                 user_id: uid.to_string(),
-                title: "직교 타일 자동화 시뮬레이션 표준 프리셋 (PRD · GDD · ASSET)".into(),
+                package_id: "game-studio".into(),
+                title: "직교 타일 자동화 시뮬레이션 표준 예시 (PRD · GDD · ASSET)".into(),
                 file_name: Some("orthogonal_factory_preset.md".into()),
                 source_md: md1,
                 updated_at: now.clone(),
@@ -1088,6 +1279,7 @@ fn seeded_cleanroom_vault(uid: &str) -> UserVault {
             DocRecord {
                 id: 2,
                 user_id: uid.to_string(),
+                package_id: "game-studio".into(),
                 title: "Squad Operation - 하얀감염 통합 검증 명세 (서버 · 기술 · DB · ASSET)".into(),
                 file_name: Some("white_infection_spec.md".into()),
                 source_md: md2,
@@ -1095,5 +1287,6 @@ fn seeded_cleanroom_vault(uid: &str) -> UserVault {
             },
         ],
         todos,
+        custom_packages: Vec::new(),
     }
 }

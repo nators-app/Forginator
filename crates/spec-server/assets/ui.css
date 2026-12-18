@@ -1,6 +1,7 @@
-/* Forginator UI System — /unslop + /ui-ux-pro-max-skill Craft Edition
- * Neutral warm drafting-paper ramp + Cast-Iron Forge Dark mode.
- * 4px spacing scale, 44px touch targets, 0 gradients, 0 glows, 0 emojis, tabular-nums.
+/* Forginator UI System v0.3.0 — /unslop + /ui-ux-pro-max-skill + /humanizer Edition
+ * Warm Drafting-Table Light (#F6F5F1) + Cast-Iron Dark (#141517).
+ * 4px spacing scale, 44-48px touch targets, 16px mobile inputs (zero iOS zoom),
+ * mobile bottom 4-tab dock + safe-area insets, 0 gradients, 0 glows, 0 emojis.
  */
 :root {
   --bg: #F6F5F1;
@@ -8,7 +9,7 @@
   --surface-alt: #EFECE4;
   --text: #22211F;
   --text-sec: #52504B;
-  --text-muted: #76736C;
+  --text-muted: #726F68;
   --line: rgba(34, 33, 31, 0.11);
   --line-strong: rgba(34, 33, 31, 0.22);
   --accent: #2F5D50;
@@ -30,7 +31,7 @@
   --surface-alt: #24272B;
   --text: #ECEAE4;
   --text-sec: #B7B4AC;
-  --text-muted: #85827A;
+  --text-muted: #8E8B82;
   --line: rgba(236, 234, 228, 0.09);
   --line-strong: rgba(236, 234, 228, 0.18);
   --accent: #4E9A84;
@@ -49,6 +50,8 @@
 html, body {
   margin: 0;
   min-height: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
   background: var(--bg);
   color: var(--text);
   font-family: "Pretendard", "Noto Sans KR", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -62,8 +65,6 @@ code, pre, .mono {
   font-variant-numeric: tabular-nums;
 }
 
-.tabular { font-variant-numeric: tabular-nums; }
-
 button, input, select, textarea {
   font: inherit;
   color: inherit;
@@ -72,13 +73,19 @@ button, input, select, textarea {
   border-radius: var(--radius-ctrl);
 }
 
+select {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 button, select {
   cursor: pointer;
   min-height: 44px;
-  padding: 8px 16px;
+  padding: 8px 14px;
   font-size: 14px;
   font-weight: 500;
-  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
 input, textarea {
@@ -93,7 +100,7 @@ textarea {
 }
 
 button:hover { background: var(--surface-alt); }
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible {
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -104,12 +111,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   border-color: var(--accent);
 }
 .btn-primary:hover { opacity: 0.92; background: var(--accent); }
-
-.btn-warn {
-  background: var(--warn-soft);
-  color: var(--warn);
-  border-color: var(--warn);
-}
 
 .btn-danger {
   background: var(--danger-soft);
@@ -125,6 +126,23 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 .btn-quiet:hover { background: var(--surface-alt); color: var(--text); }
 
+.btn-link-outline, .btn-inline-file {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 8px 14px;
+  font-size: 14px;
+  font-weight: 500;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-ctrl);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+.btn-link-outline:hover, .btn-inline-file:hover { background: var(--surface-alt); }
+
 .icon {
   width: 16px;
   height: 16px;
@@ -134,14 +152,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   flex-shrink: 0;
 }
 
-/* ── Header Bar ── */
+/* ── Top Header Bar ── */
 .topbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 24px;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) 24px 12px;
   background: var(--surface);
   border-bottom: 1px solid var(--line);
 }
@@ -155,7 +173,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 #user-email {
-  max-width: 200px;
+  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -188,11 +206,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .brand-sub {
   font-size: 13px;
+  font-weight: 400;
   color: var(--text-muted);
   margin-left: 8px;
 }
-
-.topbar-right-legacy-unused { display: none; }
 
 .status-pill {
   display: inline-flex;
@@ -212,16 +229,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   background: var(--accent);
 }
 
-/* ── Auth Split Hero (/unslop Scene Split) ── */
+/* ── Login / Closed-Vault Setup Split ── */
 .auth-shell {
-  max-width: 1120px;
-  margin: 40px auto;
+  max-width: 1080px;
+  margin: 36px auto;
   padding: 0 24px;
 }
 
 .auth-split {
   display: grid;
-  grid-template-columns: minmax(320px, 440px) 1fr;
+  grid-template-columns: minmax(320px, 460px) 1fr;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-panel);
@@ -240,18 +257,34 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   margin: 0 0 8px;
   font-size: 24px;
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 1.35;
 }
 
 .auth-pane p {
   margin: 0;
   color: var(--text-sec);
   font-size: 14px;
+  line-height: 1.55;
+}
+
+.auth-form {
+  display: grid;
+  gap: 12px;
+}
+
+.auth-hint {
+  margin: 0;
+}
+
+.auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .auth-visual {
   position: relative;
-  min-height: 380px;
+  min-height: 360px;
   background: var(--surface-alt);
   border-left: 1px solid var(--line);
 }
@@ -265,7 +298,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .field {
   display: grid;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .field label {
@@ -278,6 +312,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  align-items: center;
 }
 
 /* ── Main Workbench Shell ── */
@@ -304,6 +339,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
+}
+
+.sidebar-docs-section {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.upload-trigger {
+  cursor: pointer;
+  margin-top: 4px;
+  border: 1px dashed var(--line-strong) !important;
 }
 
 .nav-group {
@@ -365,10 +411,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   font-variant-numeric: tabular-nums;
 }
 
+/* Mobile-only elements hidden on desktop */
+.mobile-doc-bar, .mobile-bottom-nav {
+  display: none;
+}
+
 /* ── Workspace Content Panels ── */
 .stage-col {
   display: grid;
-  gap: 20px;
+  gap: 16px;
   min-width: 0;
 }
 
@@ -401,7 +452,46 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   color: var(--text-sec);
 }
 
-/* ── Moment 1: Live WASM Token Density Gauge ── */
+.author-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.author-toolbar select {
+  max-width: 320px;
+}
+
+/* ── Pluggable Package Installer Drawer ── */
+.pkg-drawer {
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctrl);
+  background: var(--surface-alt);
+}
+
+.pkg-drawer summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-sec);
+}
+
+.pkg-drawer-body {
+  margin-top: 12px;
+  display: grid;
+  gap: 10px;
+}
+
+.pkg-drawer-body textarea {
+  width: 100%;
+  font-size: 12.5px;
+}
+
+/* ── Live WASM Token Density Gauge ── */
 .gauge-box {
   background: var(--surface-alt);
   border: 1px solid var(--line);
@@ -412,9 +502,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .gauge-top {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: baseline;
-  gap: 12px;
+  gap: 8px;
   font-size: 13px;
   margin-bottom: 8px;
 }
@@ -438,11 +529,20 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .gauge-fill[data-band="optimal"] { background: var(--accent); }
 .gauge-fill[data-band="over"] { background: var(--danger); }
 
-/* ── Template Sections, Auto-Complete & Examples ── */
+/* ── Template Sections & Editor ── */
 .split-editor {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 20px;
+}
+
+.editor-col {
+  align-content: start;
+}
+
+.editor-textarea {
+  width: 100%;
+  font-size: 13.5px;
 }
 
 .section-card {
@@ -461,7 +561,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .hint {
-  margin: 0 0 12px;
+  margin: 0 0 10px;
   font-size: 13px;
   color: var(--text-sec);
 }
@@ -474,8 +574,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .chip-btn {
-  min-height: 36px;
-  padding: 6px 10px;
+  min-height: 40px;
+  padding: 6px 12px;
   font-size: 13px;
   text-align: left;
   background: var(--surface);
@@ -492,7 +592,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   color: var(--text-sec);
 }
 
-/* ── Asset Banner (Single Visual Moment inside App) ── */
+/* ── Asset Prompt Builder ── */
 .asset-banner {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -501,19 +601,35 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   border: 1px solid var(--line);
   border-radius: var(--radius-ctrl);
   background: var(--surface-alt);
-  margin-bottom: 16px;
+  margin-top: 16px;
 }
+
+.banner-title { font-size: 14px; }
+.banner-hint { margin: 4px 0 8px; }
+.full-select { width: 100%; margin-bottom: 8px; }
+.full-textarea { width: 100%; font-size: 12.5px; }
 
 .asset-banner img {
   width: 100%;
-  height: 132px;
+  height: 128px;
   object-fit: cover;
   border-radius: 6px;
   border: 1px solid var(--line);
   order: -1;
 }
 
-/* ── Signature: 3px Left Status Hairline on Checklist & OX Cards ── */
+/* ── Checklist Items ── */
+.todo-add-form {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.filter-bar {
+  margin-bottom: 12px;
+}
+
 .item-list {
   list-style: none;
   padding: 0;
@@ -538,11 +654,12 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .item-row.done .item-title { text-decoration: line-through; color: var(--text-muted); }
 
 .item-check {
-  width: 20px;
-  height: 20px;
-  min-height: 20px;
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
   margin-top: 2px;
   accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .item-body { flex: 1; min-width: 0; }
@@ -554,6 +671,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   margin-bottom: 4px;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.item-title {
+  overflow-wrap: anywhere;
 }
 
 .tag {
@@ -576,9 +697,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   font-size: 13px;
   color: var(--text-sec);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
-/* ── Lens Tabs (Checklist / Source / Report / Slides / Voice Briefing) ── */
 .subtabs {
   display: flex;
   flex-wrap: wrap;
@@ -589,7 +710,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .subtab-btn {
-  min-height: 36px;
+  min-height: 40px;
   padding: 6px 12px;
   border: 1px solid transparent;
   background: transparent;
@@ -602,7 +723,62 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   font-weight: 600;
 }
 
-/* ── Moment 2: OX Approval Desk Cards ── */
+.source-box {
+  padding: 16px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctrl);
+  font-size: 13.5px;
+  margin: 0;
+}
+
+/* ── 3-Tier Dual Brain Console (대분류 Gemini/Claude · 중분류 모델 · 소분류 추론 강도) ── */
+.brain-console {
+  padding: 16px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  margin-bottom: 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.brain-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 1.25fr);
+  gap: 12px;
+}
+
+.brain-grid select {
+  width: 100%;
+}
+
+.brain-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctrl);
+  font-size: 12.5px;
+  color: var(--text-sec);
+}
+
+.brain-meta-bar code {
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
+.brain-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ── OX Proposal Cards ── */
 .ox-card {
   border: 1px solid var(--line);
   border-left: 3px solid var(--warn);
@@ -616,7 +792,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .ox-diff {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 12px;
   margin: 12px 0;
 }
@@ -628,6 +804,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   border: 1px solid var(--line);
   font-size: 13px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .diff-label {
@@ -638,48 +815,270 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   display: block;
 }
 
-.stat-row {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 16px;
+.ox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
 }
 
-.stat-box {
-  padding: 12px 16px;
+/* ── MCP Panel ── */
+.mcp-token-panel {
+  margin-bottom: 20px;
+  display: grid;
+  gap: 12px;
+}
+
+.code-block {
+  padding: 12px;
+  background: var(--surface-alt);
   border: 1px solid var(--line);
   border-radius: var(--radius-ctrl);
-  background: var(--surface-alt);
+  overflow-x: auto;
+  font-size: 12.5px;
+  margin: 0;
 }
-.stat-box span { display: block; font-size: 12px; color: var(--text-muted); }
-.stat-box strong { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
 
-.slide-stage {
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-card);
-  padding: 32px;
+.mcp-test-section {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+
+.mcp-test-section h3 {
+  margin: 0 0 10px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.mcp-test-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.console-out {
+  padding: 14px;
   background: var(--bg);
-  min-height: 280px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctrl);
+  max-height: 360px;
+  overflow: auto;
+  font-size: 12.5px;
+  margin: 0;
 }
 
 .alert {
   padding: 10px 14px;
   border-radius: var(--radius-ctrl);
   font-size: 14px;
-  margin-bottom: 12px;
 }
 .alert-err { background: var(--danger-soft); color: var(--danger); }
 .alert-ok { background: var(--accent-soft); color: var(--accent); }
 
-@media (max-width: 980px) {
-  .topbar { padding: 12px 16px; }
-  .brand-sub { display: none; }
-  .workbench { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 16px; }
-  .sidebar { position: static; }
-  .card { padding: 16px; min-width: 0; overflow: hidden; }
-  .split-editor, .ox-diff, .auth-split { grid-template-columns: minmax(0, 1fr); }
-  .auth-visual { min-height: 200px; border-left: none; border-top: 1px solid var(--line); }
-  .stat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* ── Tablet Breakpoint (<= 1024px) ── */
+@media (max-width: 1024px) {
+  .split-editor, .ox-diff {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .brain-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ── Mobile Phone Narrow Viewport (<= 768px: 360px ~ 430px ergonomics) ── */
+@media (max-width: 768px) {
+  /* Prevent mobile browser auto-zoom on focus & enforce comfortable 48px touch targets */
+  input, select, textarea {
+    font-size: 16px !important;
+  }
+  button, select, input, .btn-link-outline, .btn-inline-file {
+    min-height: 48px;
+  }
+  .chip-btn, .subtab-btn {
+    min-height: 44px;
+  }
+  .item-check {
+    width: 24px;
+    height: 24px;
+    min-height: 24px;
+  }
+
+  .topbar {
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 10px;
+    gap: 8px;
+  }
+  .brand-sub, #wasm-status, #vault-lock-badge {
+    display: none;
+  }
+  .topbar .status-pill:first-child {
+    display: none;
+  }
+  #user-email {
+    max-width: 132px;
+  }
+
+  /* Compact single-screen mobile login */
+  .auth-shell {
+    margin: 12px auto 24px;
+    padding: 0 12px;
+  }
+  .auth-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .auth-pane {
+    padding: 20px 16px;
+    gap: 16px;
+  }
+  .auth-pane h2 {
+    font-size: 20px;
+  }
+  .auth-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .auth-actions button {
+    width: 100%;
+  }
+  .auth-visual {
+    min-height: 132px;
+    max-height: 148px;
+    border-left: none;
+    border-top: 1px solid var(--line);
+  }
+
+  /* Hide tall desktop sidebar; switch to top compact doc bar + bottom 4-tab bar */
+  .sidebar {
+    display: none !important;
+  }
+  .workbench {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px 12px calc(84px + env(safe-area-inset-bottom, 0px));
+    gap: 12px;
+  }
+
+  .mobile-doc-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+  }
+  .mobile-doc-bar select {
+    width: 100%;
+    min-width: 0;
+  }
+  .mobile-upload-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 48px;
+    padding: 0 12px;
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-ctrl);
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .card {
+    padding: 16px;
+    overflow: hidden;
+  }
+  .card-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .author-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .author-toolbar select,
+  .author-toolbar button,
+  #ox-doc-select,
+  .btn-link-outline {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .editor-textarea {
+    min-height: 260px;
+  }
+
+  .todo-add-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mcp-test-bar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .brain-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .brain-actions button {
+    width: 100%;
+  }
+
+  /* 50:50 thumb-friendly OX approve / reject buttons */
+  .ox-card {
+    padding: 16px;
+  }
+  .ox-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
+  }
+  .ox-actions button {
+    width: 100%;
+    padding: 8px 10px;
+  }
+
+  /* Fixed Bottom 4-Tab Bar */
+  .mobile-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    background: var(--surface);
+    border-top: 1px solid var(--line-strong);
+    padding: 4px 8px calc(4px + env(safe-area-inset-bottom, 0px));
+    gap: 4px;
+  }
+  .mob-tab {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-height: 52px;
+    padding: 6px 4px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-ctrl);
+    background: transparent;
+    color: var(--text-sec);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .mob-tab[aria-current="page"] {
+    background: var(--surface-alt);
+    color: var(--text);
+    border-color: var(--line);
+    font-weight: 600;
+  }
+  .mob-badge {
+    font-style: normal;
+    color: var(--warn);
+    font-weight: 600;
+    margin-left: 3px;
+    font-variant-numeric: tabular-nums;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -689,7 +1088,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   }
 }
 
-/* ── /ui-taste §2-4 Five States & §3-D Reading Measure ── */
 button:disabled, input:disabled, select:disabled, textarea:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -714,14 +1112,14 @@ button:active:not(:disabled) {
 }
 
 .empty-guide {
-  padding: 24px 16px;
+  padding: 20px 16px;
   border-top: 1px solid var(--line);
   color: var(--text-sec);
   font-size: 14px;
 }
 
 .inline-err {
-  margin: 6px 0 0;
+  margin: 4px 0 0;
   color: var(--danger);
   font-size: 13px;
 }
