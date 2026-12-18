@@ -194,7 +194,7 @@ pub async fn handle_mcp_rpc(
                 },
                 "serverInfo": {
                     "name": "forginator-mcp",
-                    "version": "0.3.0"
+                    "version": "0.3.2"
                 }
             }),
         )),
@@ -246,18 +246,21 @@ async fn dispatch_tool(
                 Ok(serde_json::to_value(packet).unwrap_or_default())
             } else {
                 let pkgs = store.list_packages(uid).await;
-                let wanted = args["package_id"].as_str().unwrap_or("game-studio");
+                let active_default = store.get_active_mcp_package_id(uid).await;
+                let wanted = args["package_id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(active_default.as_str());
                 let pkg = pkgs
                     .iter()
                     .find(|p| p.id == wanted)
                     .cloned()
-                    .unwrap_or_else(|| {
-                        spec_core::game_studio_package()
-                    });
+                    .unwrap_or_else(spec_core::game_studio_package);
                 Ok(json!({
                     "schema_version": "spec-ontology-v2.0",
                     "package_id": pkg.id,
                     "package_name": pkg.name,
+                    "active_engine": true,
                     "principle": "입력(기획 원문) -> 패키지 기준표(엔티티·관계·수치 제약) -> 출력(OX 검토 수정안)",
                     "entity_graph": pkg.ontology_graph
                 }))
@@ -265,8 +268,10 @@ async fn dispatch_tool(
         }
         "spec_list_packages" => {
             let pkgs = store.list_packages(uid).await;
+            let active_id = store.get_active_mcp_package_id(uid).await;
             Ok(json!({
                 "package_count": pkgs.len(),
+                "active_mcp_package_id": active_id,
                 "packages": pkgs,
                 "sample_custom_package_format": serde_json::from_str::<Value>(&sample_custom_package_json()).unwrap_or_default()
             }))
@@ -344,7 +349,9 @@ async fn dispatch_tool(
                     "asset_presets": pkg.asset_presets
                 }))
             } else {
+                let active_id = store.get_active_mcp_package_id(uid).await;
                 Ok(json!({
+                    "active_mcp_package_id": active_id,
                     "packages": pkgs,
                     "templates": all_templates(),
                     "orthogonal_tile_asset_presets": orthogonal_tile_presets()

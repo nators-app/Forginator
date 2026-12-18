@@ -8,42 +8,48 @@
 
   const DEFAULT_BRAIN_CATALOG = {
     server_status: {
+      agy_cli_installed: false,
       gemini_cli_installed: false,
       gemini_api_configured: false,
       claude_cli_installed: false,
       claude_api_configured: false,
+      live_sources: [],
     },
     families: [
       {
         id: 'gemini',
-        label: 'Gemini (Gemini CLI · API)',
+        label: 'Gemini (AGY · Gemini CLI · API)',
         models: [
-          { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro (심층 구조 · 교차 검증)' },
-          { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash (빠른 표준 검토)' },
-          { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (장문 정밀 검토)' },
-          { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (초안 경량 점검)' },
+          { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon (최상위 심층 설계)' },
+          { id: 'gemini-4-neon', label: 'Gemini 4 Neon (균형 정밀 분석)' },
+          { id: 'gemini-4-argon', label: 'Gemini 4 Argon (구조 · 엔지니어링)' },
+          { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (고속 일상 검토)' },
+          { id: 'gemini-helium', label: 'Gemini Helium (초고속 경량)' },
+          { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash (Gemini CLI 호환)' },
         ],
         efforts: [
           { id: 'low', label: 'Low (경량 · 빠른 응답)' },
           { id: 'middle', label: 'Middle (표준 · 균형 추론)' },
           { id: 'high', label: 'High (심층 · 다단계 정밀 검증)' },
+          { id: 'extreme', label: 'Extreme (초심층 · XHigh 추론)' },
         ],
       },
       {
         id: 'claude',
         label: 'Claude (Claude CLI · API)',
         models: [
-          { id: 'claude-opus-4-6', label: 'Claude Opus 4.6 (최상위 심층 설계 · opus)' },
-          { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6 (표준 균형 검토 · sonnet)' },
-          { id: 'opusplan', label: 'Claude OpusPlan (CLI 아키텍처 설계 · opusplan)' },
-          { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5 (빠른 규칙·문장 점검 · haiku)' },
+          { id: 'claude-fable-5-2', label: 'Claude Fable 5.2 (최상위 초장기 추론 · fable)' },
+          { id: 'claude-opus-5-5', label: 'Claude Opus 5.5 (대규모 구조 감사 · opus)' },
+          { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (고속 정밀 균형 · sonnet)' },
+          { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5 (빠른 규칙 점검 · haiku)' },
+          { id: 'opusplan', label: 'Claude OpusPlan (CLI 설계 플래닝 · opusplan)' },
         ],
         efforts: [
           { id: 'low', label: 'Low (경량 · --effort low)' },
           { id: 'middle', label: 'Middle (표준 · --effort medium)' },
           { id: 'high', label: 'High (심층 · --effort high)' },
           { id: 'extreme', label: 'Extreme (초심층 · --effort xhigh / ultrathink)' },
-          { id: 'max', label: 'Max (최대 한계 추론 · --effort max / 32k)' },
+          { id: 'max', label: 'Max (최대 한계 추론 · --effort max)' },
         ],
       },
     ],
@@ -60,10 +66,13 @@
     samplePackageJson: '',
     selectedTemplate: null,
     brainCatalog: DEFAULT_BRAIN_CATALOG,
+    brainKeys: null,
+    mcpStatus: null,
+    teamData: { is_owner: true, members: [] },
     brainChoice: {
-      family: localStorage.getItem('forgi-brain-family') || 'claude',
-      geminiModel: localStorage.getItem('forgi-model-gemini') || 'gemini-3.1-pro-preview',
-      claudeModel: localStorage.getItem('forgi-model-claude') || 'claude-sonnet-4-6',
+      family: localStorage.getItem('forgi-brain-family') || 'gemini',
+      geminiModel: localStorage.getItem('forgi-model-gemini-v4') || 'gemini-4-neon',
+      claudeModel: localStorage.getItem('forgi-model-claude-v5') || 'claude-opus-5-5',
       geminiEffort: localStorage.getItem('forgi-effort-gemini') || 'high',
       claudeEffort: localStorage.getItem('forgi-effort-claude') || 'high',
     },
@@ -111,7 +120,12 @@
 
   async function api(path, opts = {}) {
     const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-    const res = await fetch(path, Object.assign({}, opts, { headers }));
+    let res;
+    try {
+      res = await fetch(path, Object.assign({}, opts, { headers }));
+    } catch (_) {
+      throw new Error('서버와 통신하지 못했습니다. 잠시 후 다시 눌러 주세요.');
+    }
     if (res.status === 204) return null;
     const isJson = (res.headers.get('content-type') || '').includes('application/json');
     const body = isJson ? await res.json() : await res.text();
@@ -177,6 +191,7 @@
     });
     if (nav === 'docs') renderDocsPane();
     if (nav === 'ox') renderOxPane();
+    if (nav === 'mcp') refreshMcpControlPlane();
   }
 
   // ── Pluggable Domain Packages & Templates ─────────────────────
@@ -341,10 +356,10 @@
     modSel.onchange = () => {
       if (state.brainChoice.family === 'gemini') {
         state.brainChoice.geminiModel = modSel.value;
-        localStorage.setItem('forgi-model-gemini', modSel.value);
+        localStorage.setItem('forgi-model-gemini-v4', modSel.value);
       } else {
         state.brainChoice.claudeModel = modSel.value;
-        localStorage.setItem('forgi-model-claude', modSel.value);
+        localStorage.setItem('forgi-model-claude-v5', modSel.value);
       }
       updateBrainPreviewStrip();
     };
@@ -364,8 +379,8 @@
 
   function currentBrainPayload() {
     return {
-      family: $('#brain-family')?.value || 'claude',
-      model: $('#brain-model')?.value || 'claude-sonnet-4-6',
+      family: $('#brain-family')?.value || 'gemini',
+      model: $('#brain-model')?.value || 'gemini-4-neon',
       effort: $('#brain-effort')?.value || 'high',
     };
   }
@@ -377,23 +392,34 @@
     let readiness = '';
 
     if (p.family === 'gemini') {
-      cliPreview = `gemini --model ${p.model} -p (강도: ${p.effort})`;
+      const eff = p.effort === 'extreme' ? 'xhigh' : p.effort === 'middle' ? 'medium' : p.effort;
+      if (st.agy_cli_installed) {
+        const agySuffix = p.model === 'gemini-4-carbon' && eff === 'xhigh' ? 'high' : eff;
+        const agyModel = ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-helium'].includes(p.model)
+          ? `${p.model}-${agySuffix}`
+          : p.model;
+        cliPreview = `agy -p --model ${agyModel} --effort ${eff}`;
+      } else {
+        cliPreview = `gemini --model ${p.model} -p (thinkingLevel: ${eff.toUpperCase()})`;
+      }
       const ready = st.gemini_cli_installed || st.gemini_api_configured;
       readiness = ready
-        ? '서버 Gemini 두뇌 연결됨 (키 외부 비노출)'
+        ? '서버 Gemini 4 두뇌 연결됨 (키 외부 비노출)'
         : '서버 Gemini 키 미등록 · 실행 시 내장 기준표로 먼저 검토합니다';
     } else {
-      const cliAlias = p.model === 'claude-opus-4-6' ? 'opus'
-        : p.model === 'claude-haiku-4-5' ? 'haiku'
+      const cliAlias = p.model === 'claude-fable-5-2' ? 'fable'
+        : p.model === 'claude-opus-5-5' ? 'opus'
+        : p.model === 'claude-sonnet-5-5' ? 'sonnet'
+        : p.model === 'claude-haiku-5-5' ? 'haiku'
         : p.model === 'opusplan' ? 'opusplan'
-        : 'sonnet';
+        : p.model;
       const cliEff = p.effort === 'extreme' ? 'xhigh (ultrathink)'
         : p.effort === 'middle' ? 'medium'
         : p.effort;
       cliPreview = `claude -p --model ${cliAlias} --effort ${cliEff}`;
       const ready = st.claude_cli_installed || st.claude_api_configured;
       readiness = ready
-        ? '서버 Claude 두뇌 연결됨 (키 외부 비노출)'
+        ? '서버 Claude 5.5/Fable 두뇌 연결됨 (키 외부 비노출)'
         : '서버 Claude 키 미등록 · 실행 시 내장 기준표로 먼저 검토합니다';
     }
 
@@ -633,6 +659,159 @@
     }
   }
 
+  // ── Brain Key Vault · Unified MCP Engine · Team Management ────
+  async function refreshMcpControlPlane() {
+    try {
+      const [keys, mcp, team] = await Promise.all([
+        api('/api/brain/keys'),
+        api('/api/mcp/status'),
+        api('/api/team/members'),
+      ]);
+      state.brainKeys = keys;
+      state.mcpStatus = mcp;
+      state.teamData = team || { is_owner: false, members: [] };
+      renderMcpPane();
+    } catch (err) {
+      notify(err.message, true);
+    }
+  }
+
+  function renderProviderKeyCard(prefix, info) {
+    const badge = $(`#${prefix}-key-badge`);
+    const meta = $(`#${prefix}-key-meta`);
+    const toggleBtn = $(`#${prefix}-key-toggle`);
+    const deleteBtn = $(`#${prefix}-key-delete`);
+    if (!badge || !meta || !toggleBtn || !deleteBtn || !info) return;
+
+    badge.textContent = info.connected ? '적용됨 (연결됨)' : info.source_label;
+    badge.className = info.connected ? 'tag' : 'tag pending';
+
+    const hintPart = info.masked_hint ? `마스킹 키: ${info.masked_hint}` : '저장된 키 없음';
+    const actorPart = info.updated_by ? ` · 최근 변경: ${info.updated_by}` : '';
+    meta.textContent = `${info.source_label} · ${hintPart}${actorPart}`;
+
+    if (info.connected) {
+      toggleBtn.textContent = '연결 해제';
+      toggleBtn.disabled = false;
+      toggleBtn.dataset.nextEnabled = 'false';
+    } else if (info.has_stored_key || info.env_fallback_available) {
+      toggleBtn.textContent = '다시 연결';
+      toggleBtn.disabled = false;
+      toggleBtn.dataset.nextEnabled = 'true';
+    } else {
+      toggleBtn.textContent = '연결 해제';
+      toggleBtn.disabled = true;
+      toggleBtn.dataset.nextEnabled = 'false';
+    }
+
+    deleteBtn.disabled = !info.has_stored_key && !info.connected;
+  }
+
+  function renderMcpPane() {
+    if (state.brainKeys) {
+      renderProviderKeyCard('gem', state.brainKeys.gemini);
+      renderProviderKeyCard('cld', state.brainKeys.claude);
+    }
+
+    const mcp = state.mcpStatus;
+    if (mcp) {
+      const epText = $('#mcp-endpoint-text');
+      if (epText) {
+        epText.textContent = mcp.endpoint_ready
+          ? `/mcp 연결됨 · ${mcp.active_engine_title}`
+          : '/mcp 점검 필요';
+      }
+      const genLabel = $('#mcp-gen-label');
+      if (genLabel) {
+        genLabel.textContent = `활성 열쇠 세대 #${mcp.key_generation}`;
+      }
+
+      const engList = $('#mcp-engine-list');
+      if (engList) {
+        engList.innerHTML = (mcp.engines || []).map((eng) => `
+          <div class="engine-card ${eng.active ? 'active' : ''}">
+            <div class="engine-info">
+              <div class="engine-title-row">
+                <strong>${esc(eng.engine_title)}</strong>
+                <span class="tag">${esc(eng.category_label)} · 양식 ${eng.templates_count}종</span>
+              </div>
+              <p class="engine-desc">${esc(eng.description)}</p>
+            </div>
+            ${eng.active
+              ? `<span class="engine-status-pill"><span class="dot" aria-hidden="true"></span>${esc(eng.status_label)}</span>`
+              : `<button type="button" data-apply-engine="${esc(eng.package_id)}">엔진 적용</button>`}
+          </div>
+        `).join('');
+
+        engList.querySelectorAll('[data-apply-engine]').forEach((btn) => {
+          btn.onclick = async () => {
+            btn.disabled = true;
+            try {
+              const updated = await api('/api/mcp/engine', {
+                method: 'POST',
+                body: JSON.stringify({ package_id: btn.dataset.applyEngine }),
+              });
+              state.mcpStatus = updated;
+              state.selectedPackageId = updated.active_package_id;
+              renderPackageAndTemplates();
+              renderMcpPane();
+              notify(`${updated.active_engine_title}이 기본 MCP 엔진으로 적용되었습니다.`);
+            } catch (err) {
+              notify(err.message, true);
+            } finally {
+              btn.disabled = false;
+            }
+          };
+        });
+      }
+    }
+
+    const teamList = $('#team-member-list');
+    const addForm = $('#add-team-form');
+    const memberNote = $('#team-member-only-note');
+    if (teamList && state.teamData) {
+      const isOwner = Boolean(state.teamData.is_owner);
+      if (addForm) addForm.hidden = !isOwner;
+      if (memberNote) memberNote.hidden = isOwner;
+
+      teamList.innerHTML = (state.teamData.members || []).map((m) => `
+        <li class="team-row">
+          <div class="team-row-meta">
+            <strong class="mono">${esc(m.email)}</strong>
+            <span class="tag ${m.role === 'owner' ? '' : 'pending'}">${m.role === 'owner' ? '오너' : '인증 팀원'}</span>
+            ${m.is_self ? '<span class="hint" style="margin:0;">현재 로그인</span>' : ''}
+          </div>
+          ${isOwner && m.role !== 'owner'
+            ? `<button type="button" class="btn-danger" data-revoke-member="${esc(m.email)}">접근 해제</button>`
+            : ''}
+        </li>
+      `).join('');
+
+      teamList.querySelectorAll('[data-revoke-member]').forEach((btn) => {
+        btn.onclick = async () => {
+          const targetEmail = btn.dataset.revokeMember;
+          btn.disabled = true;
+          try {
+            await api(`/api/team/members/${encodeURIComponent(targetEmail)}`, { method: 'DELETE' });
+            notify(`${targetEmail} 계정의 저장소 접근 권한이 즉시 해제되었습니다.`);
+            await refreshMcpControlPlane();
+          } catch (err) {
+            notify(err.message, true);
+            btn.disabled = false;
+          }
+        };
+      });
+    }
+  }
+
+  async function syncCatalogAfterKeyChange() {
+    try {
+      const fresh = await api('/api/brain/catalog?refresh=1');
+      state.brainCatalog = fresh || DEFAULT_BRAIN_CATALOG;
+      renderBrainSelectors();
+    } catch (_) {}
+  }
+
   async function init() {
     initTheme();
     await bootWasm();
@@ -739,7 +918,8 @@
         state.packages = pkgData.packages || [];
         state.selectedPackageId = installed.id;
         renderPackageAndTemplates();
-        notify(`${installed.name} 패키지가 등록되어 즉시 전환되었습니다.`);
+        await refreshMcpControlPlane();
+        notify(`${installed.name} 패키지가 등록되어 통합 MCP 엔진 목록에도 추가되었습니다.`);
       } catch (err) {
         notify(`패키지 등록 실패: ${err.message}`, true);
       }
@@ -835,7 +1015,99 @@
       }
     };
 
+    const refreshBtn = $('#refresh-brain-models');
+    if (refreshBtn) {
+      refreshBtn.onclick = async () => {
+        refreshBtn.disabled = true;
+        try {
+          const fresh = await api('/api/brain/catalog?refresh=1');
+          state.brainCatalog = fresh || DEFAULT_BRAIN_CATALOG;
+          renderBrainSelectors();
+          const live = (state.brainCatalog.server_status?.live_sources || []).join(', ');
+          notify(live ? `실시간 API 모델 목록을 갱신했습니다 (${live}).` : '최신 모델 카탈로그(Gemini 4 원소 계열 · Claude 5.5/Fable 5.2)로 동기화했습니다.');
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          refreshBtn.disabled = false;
+        }
+      };
+    }
+
+    const bindProviderKeyControls = (prefix, provider, labelKo) => {
+      const saveBtn = $(`#${prefix}-key-save`);
+      const toggleBtn = $(`#${prefix}-key-toggle`);
+      const delBtn = $(`#${prefix}-key-delete`);
+      const input = $(`#${prefix}-key-input`);
+
+      if (saveBtn && input) {
+        saveBtn.onclick = async () => {
+          const val = input.value.trim();
+          if (!val) {
+            notify(`새 ${labelKo} API 키를 입력해 주세요.`, true);
+            return;
+          }
+          saveBtn.disabled = true;
+          try {
+            state.brainKeys = await api('/api/brain/keys', {
+              method: 'POST',
+              body: JSON.stringify({ provider, api_key: val }),
+            });
+            input.value = '';
+            renderMcpPane();
+            await syncCatalogAfterKeyChange();
+            notify(`${labelKo} API 키가 암호화 저장되어 서버 재배포 없이 즉시 적용되었습니다.`);
+          } catch (err) {
+            notify(err.message, true);
+          } finally {
+            saveBtn.disabled = false;
+          }
+        };
+      }
+
+      if (toggleBtn) {
+        toggleBtn.onclick = async () => {
+          const nextEnabled = toggleBtn.dataset.nextEnabled === 'true';
+          toggleBtn.disabled = true;
+          try {
+            state.brainKeys = await api(`/api/brain/keys/${provider}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ enabled: nextEnabled }),
+            });
+            renderMcpPane();
+            await syncCatalogAfterKeyChange();
+            notify(nextEnabled ? `${labelKo} API 키가 다시 연결되었습니다.` : `${labelKo} API 키 연결이 즉시 해제되었습니다.`);
+          } catch (err) {
+            notify(err.message, true);
+          } finally {
+            toggleBtn.disabled = false;
+          }
+        };
+      }
+
+      if (delBtn) {
+        delBtn.onclick = async () => {
+          delBtn.disabled = true;
+          try {
+            state.brainKeys = await api(`/api/brain/keys/${provider}`, { method: 'DELETE' });
+            if (input) input.value = '';
+            renderMcpPane();
+            await syncCatalogAfterKeyChange();
+            notify(`${labelKo} API 키가 서버 저장소에서 영구 삭제되었으며 기존 환경변수 키도 차단되었습니다.`);
+          } catch (err) {
+            notify(err.message, true);
+          } finally {
+            delBtn.disabled = false;
+          }
+        };
+      }
+    };
+
+    bindProviderKeyControls('gem', 'gemini', 'Gemini');
+    bindProviderKeyControls('cld', 'claude', 'Claude');
+
     $('#issue-mcp-token').onclick = async () => {
+      const btn = $('#issue-mcp-token');
+      btn.disabled = true;
       try {
         const res = await api('/api/mcp/token', { method: 'POST' });
         const origin = location.origin;
@@ -847,33 +1119,68 @@ claude mcp add --transport http forginator "${origin}/mcp" --header "Authorizati
 # 2) 내 PC가 켜져 있을 때 워커 실행 (웹에서 고른 Gemini/Claude 모델·강도 자동 적용)
 forginator local-worker --server "${origin}" --token "${res.token}"`;
         $('#mcp-token-panel').hidden = false;
+        notify(`전용 MCP 연결 열쇠가 발급되었습니다 (열쇠 세대 #${res.key_generation}).`);
       } catch (err) {
         notify(err.message, true);
+      } finally {
+        btn.disabled = false;
       }
     };
 
-    $('#test-mcp-tool-btn').onclick = async () => {
-      const toolName = $('#mcp-tool-select').value;
-      const args = toolName === 'spec_read_concept' || toolName === 'spec_export_git_ready'
-        ? { doc_id: state.activeDocId || 1 }
-        : toolName === 'ontology_get_mindset'
-        ? { package_id: state.selectedPackageId }
-        : {};
-      try {
-        const rpc = await api('/mcp', {
-          method: 'POST',
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'tools/call',
-            params: { name: toolName, arguments: args },
-          }),
-        });
-        $('#mcp-console-out').textContent = rpc?.result?.content?.[0]?.text || JSON.stringify(rpc, null, 2);
-      } catch (err) {
-        $('#mcp-console-out').textContent = err.message;
-      }
-    };
+    const hideTokenBtn = $('#hide-mcp-token-panel');
+    if (hideTokenBtn) {
+      hideTokenBtn.onclick = () => {
+        $('#mcp-token-panel').hidden = true;
+        $('#mcp-token-out').textContent = '';
+        $('#mcp-cli-cmd').textContent = '';
+      };
+    }
+
+    const revokeMcpBtn = $('#revoke-mcp-tokens');
+    if (revokeMcpBtn) {
+      revokeMcpBtn.onclick = async () => {
+        revokeMcpBtn.disabled = true;
+        try {
+          const res = await api('/api/mcp/revoke', { method: 'POST' });
+          $('#mcp-token-panel').hidden = true;
+          $('#mcp-token-out').textContent = '';
+          $('#mcp-cli-cmd').textContent = '';
+          await refreshMcpControlPlane();
+          notify(`이전에 발급된 모든 MCP 연결 열쇠가 즉시 차단되었습니다 (새 열쇠 세대 #${res.key_generation}).`);
+        } catch (err) {
+          notify(err.message, true);
+        } finally {
+          revokeMcpBtn.disabled = false;
+        }
+      };
+    }
+
+    const teamForm = $('#add-team-form');
+    if (teamForm) {
+      teamForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const emailInput = $('#team-email');
+        const pwInput = $('#team-password');
+        const email = emailInput.value.trim();
+        const password = pwInput.value;
+        if (!email || password.length < 8) {
+          notify('팀원 이메일과 8자 이상의 초기 비밀번호를 입력해 주세요.', true);
+          return;
+        }
+        try {
+          const added = await api('/api/team/members', {
+            method: 'POST',
+            body: JSON.stringify({ email, password }),
+          });
+          emailInput.value = '';
+          pwInput.value = '';
+          await refreshMcpControlPlane();
+          notify(`인증 팀원(${added.email})이 추가되었습니다. 이제 같은 기획서 저장소에 로그인할 수 있습니다.`);
+        } catch (err) {
+          notify(err.message, true);
+        }
+      };
+    }
 
     try {
       const me = await api('/api/auth/me');
@@ -905,7 +1212,7 @@ forginator local-worker --server "${origin}" --token "${res.token}"`;
 
     renderPackageAndTemplates();
     renderBrainSelectors();
-    await refreshWorkspace();
+    await Promise.all([refreshWorkspace(), refreshMcpControlPlane()]);
   }
 
   document.addEventListener('DOMContentLoaded', init);

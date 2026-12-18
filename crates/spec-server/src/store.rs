@@ -1,5 +1,8 @@
 use crate::ai_brain::BrainProfileReq;
-use crate::tunnel_seal::{open_tunnel_token, seal_tunnel_token, AgentTunnelClaims};
+use crate::tunnel_seal::{
+    mask_key_hint, open_tunnel_token, open_vault_secret, seal_tunnel_token, seal_vault_secret,
+    AgentTunnelClaims,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -25,9 +28,99 @@ const PBKDF2_ROUNDS: u32 = 600_000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSession {
     pub uid: String,
+    pub workspace_uid: String,
     pub email: String,
+    pub role: String,
     pub session_cookie: String,
     pub auth_provider: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthContext {
+    pub caller_uid: String,
+    pub workspace_uid: String,
+    pub email: String,
+    pub role: String,
+}
+
+impl AuthContext {
+    pub fn is_owner(&self) -> bool {
+        self.role == "owner"
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamMemberInfo {
+    pub email: String,
+    pub role: String,
+    pub created_at: String,
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EncryptedBrainEntry {
+    pub sealed_value: Option<String>,
+    pub masked_hint: Option<String>,
+    pub enabled: bool,
+    pub env_blocked: bool,
+    pub updated_at: Option<String>,
+    pub updated_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct BrainKeyVaultFile {
+    pub gemini: EncryptedBrainEntry,
+    pub claude: EncryptedBrainEntry,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedBrainKeys {
+    pub gemini_key: Option<String>,
+    pub gemini_env_blocked: bool,
+    pub claude_key: Option<String>,
+    pub claude_env_blocked: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderKeyPublicStatus {
+    pub provider: &'static str,
+    pub connected: bool,
+    pub has_stored_key: bool,
+    pub enabled: bool,
+    pub env_fallback_available: bool,
+    pub env_blocked: bool,
+    pub source_label: &'static str,
+    pub masked_hint: Option<String>,
+    pub updated_at: Option<String>,
+    pub updated_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BrainKeysPublicStatus {
+    pub gemini: ProviderKeyPublicStatus,
+    pub claude: ProviderKeyPublicStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct McpEngineCard {
+    pub package_id: String,
+    pub engine_title: String,
+    pub category_label: String,
+    pub description: String,
+    pub templates_count: usize,
+    pub tools_count: usize,
+    pub active: bool,
+    pub status_label: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct McpEngineStatus {
+    pub endpoint_ready: bool,
+    pub active_package_id: String,
+    pub active_engine_title: String,
+    pub tools_count: usize,
+    pub key_generation: u32,
+    pub engines: Vec<McpEngineCard>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -97,6 +190,19 @@ pub struct CliReviewJob {
     pub message: Option<String>,
 }
 
+fn default_owner_role() -> String {
+    "owner".into()
+}
+fn is_default_owner_role(s: &String) -> bool {
+    s == "owner"
+}
+fn is_default_doc_package_id(s: &String) -> bool {
+    s == "game-studio"
+}
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredAccount {
     uid: String,
@@ -104,6 +210,23 @@ struct StoredAccount {
     salt_b64: String,
     pbkdf2_b64: String,
     created_at: String,
+    #[serde(
+        default = "default_owner_role",
+        skip_serializing_if = "is_default_owner_role"
+    )]
+    role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    workspace_uid: String,
+}
+
+impl StoredAccount {
+    fn effective_workspace_uid(&self) -> String {
+        if self.workspace_uid.trim().is_empty() {
+            self.uid.clone()
+        } else {
+            self.workspace_uid.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +237,13 @@ struct UserVault {
     todos: Vec<TodoRecord>,
     #[serde(default)]
     custom_packages: Vec<SpecPackage>,
+    #[serde(
+        default = "default_doc_package_id",
+        skip_serializing_if = "is_default_doc_package_id"
+    )]
+    active_mcp_package_id: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    mcp_key_generation: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +273,7 @@ pub struct AppStore {
     pub pinned_owner_email: Option<String>,
     data_dir: PathBuf,
     accounts: Arc<RwLock<HashMap<String, StoredAccount>>>,
+    brain_keys: Arc<RwLock<BrainKeyVaultFile>>,
     vaults: Arc<RwLock<HashMap<String, UserVault>>>,
     jobs: Arc<RwLock<Vec<CliReviewJob>>>,
     login_failures: Arc<RwLock<HashMap<String, (u32, i64)>>>, // ip -> (count, unlock_unix)
@@ -186,6 +317,12 @@ impl AppStore {
                 .await
                 .unwrap_or_default();
 
+        let brain_vault_path = data_dir.join("brain_vault.json");
+        let brain_vault_loaded: BrainKeyVaultFile =
+            read_verified_json::<BrainKeyVaultFile>(&brain_vault_path)
+                .await
+                .unwrap_or_default();
+
         // 예측 가능한 기본 데모 계정 시드를 생성하지 않고,
         // 서버 환경변수(OWNER_EMAIL + OWNER_INITIAL_PASSWORD)가 주어진 경우에만 오너 계정을 자동 생성합니다.
         let pinned_owner_email = std::env::var("OWNER_EMAIL")
@@ -198,7 +335,7 @@ impl AppStore {
         ) {
             if owner_pw.chars().count() >= 8 && !accounts_map.contains_key(owner_em) {
                 let uid = format!("owner-{}", &sha256_hex(owner_em)[..16]);
-                let acc = create_stored_account(owner_em, &owner_pw, &uid);
+                let acc = create_stored_account(owner_em, &owner_pw, &uid, "owner", "");
                 accounts_map.insert(owner_em.clone(), acc);
                 let _ = atomic_write_verified_json(&accounts_path, &accounts_map).await;
             }
@@ -216,6 +353,7 @@ impl AppStore {
             pinned_owner_email,
             data_dir,
             accounts: Arc::new(RwLock::new(accounts_map)),
+            brain_keys: Arc::new(RwLock::new(brain_vault_loaded)),
             vaults: Arc::new(RwLock::new(HashMap::new())),
             jobs: Arc::new(RwLock::new(Vec::new())),
             login_failures: Arc::new(RwLock::new(HashMap::new())),
@@ -323,6 +461,7 @@ impl AppStore {
             sb_refresh: None,
             exp: Utc::now().timestamp() + 30 * 24 * 3600,
             label: "web-session".into(),
+            gen: 0,
         };
         seal_tunnel_token(&claims, &self.session_secret)
     }
@@ -338,11 +477,15 @@ impl AppStore {
         if norm_email.is_empty() || password.is_empty() {
             return Err("이메일과 비밀번호를 모두 입력해 주세요.".into());
         }
-        if !self.allow_multi_signup {
+        let is_registered_member = {
+            let guard = self.accounts.read().await;
+            guard.contains_key(&norm_email)
+        };
+        if !self.allow_multi_signup && !is_registered_member {
             if let Some(pinned) = &self.pinned_owner_email {
                 if &norm_email != pinned {
                     self.record_auth_failure(client_key).await;
-                    return Err("폐쇄형 저장소입니다. 등록된 오너 계정으로만 로그인할 수 있습니다.".into());
+                    return Err("폐쇄형 저장소입니다. 오너 또는 인증된 팀원 계정으로만 로그인할 수 있습니다.".into());
                 }
             }
         }
@@ -377,8 +520,10 @@ impl AppStore {
             let _ = self.ensure_user_vault(&uid).await;
             let cookie = self.issue_session_cookie(&uid, &em)?;
             return Ok(UserSession {
+                workspace_uid: uid.clone(),
                 uid,
                 email: em,
+                role: "owner".into(),
                 session_cookie: cookie,
                 auth_provider: "supabase-auth-shield",
             });
@@ -398,11 +543,14 @@ impl AppStore {
             return Err("등록되지 않은 이메일이거나 비밀번호가 맞지 않습니다.".into());
         }
         self.clear_auth_failure(client_key).await;
-        let _ = self.ensure_user_vault(&acc.uid).await;
+        let ws_uid = acc.effective_workspace_uid();
+        let _ = self.ensure_user_vault(&ws_uid).await;
         let cookie = self.issue_session_cookie(&acc.uid, &acc.email)?;
         Ok(UserSession {
             uid: acc.uid,
+            workspace_uid: ws_uid,
             email: acc.email,
+            role: acc.role,
             session_cookie: cookie,
             auth_provider: "pure-rust-pbkdf2",
         })
@@ -459,8 +607,10 @@ impl AppStore {
                 let cookie = self.issue_session_cookie(&uid, &norm_email)?;
                 return Ok((
                     Some(UserSession {
+                        workspace_uid: uid.clone(),
                         uid,
                         email: norm_email,
+                        role: "owner".into(),
                         session_cookie: cookie,
                         auth_provider: "supabase-auth-shield",
                     }),
@@ -482,7 +632,7 @@ impl AppStore {
             return Err("이미 등록된 이메일입니다. 로그인 버튼을 눌러 주세요.".into());
         }
         let uid = format!("usr-{}", &sha256_hex(&format!("{}:{}", norm_email, Utc::now().timestamp_nanos_opt().unwrap_or(0)))[..16]);
-        let acc = create_stored_account(&norm_email, password, &uid);
+        let acc = create_stored_account(&norm_email, password, &uid, "owner", "");
         guard.insert(norm_email.clone(), acc);
         let accounts_path = self.data_dir.join("accounts.json");
         atomic_write_verified_json(&accounts_path, &*guard).await?;
@@ -492,8 +642,10 @@ impl AppStore {
         let cookie = self.issue_session_cookie(&uid, &norm_email)?;
         Ok((
             Some(UserSession {
+                workspace_uid: uid.clone(),
                 uid,
                 email: norm_email,
+                role: "owner".into(),
                 session_cookie: cookie,
                 auth_provider: "pure-rust-pbkdf2",
             }),
@@ -548,9 +700,443 @@ impl AppStore {
         Ok(valid)
     }
 
-    pub fn verify_session_token(&self, token: &str) -> Result<(String, String), String> {
+    pub async fn verify_auth_token(&self, token: &str) -> Result<AuthContext, String> {
         let claims = open_tunnel_token(token, &self.session_secret, Utc::now().timestamp())?;
-        Ok((claims.uid, claims.email))
+
+        let (workspace_uid, email, role) = if self.is_supabase_auth_shield() {
+            (claims.uid.clone(), claims.email.clone(), "owner".to_string())
+        } else {
+            let norm = claims.email.trim().to_lowercase();
+            let guard = self.accounts.read().await;
+            let Some(acc) = guard.get(&norm) else {
+                return Err("접근 권한이 해제되었거나 존재하지 않는 계정입니다.".into());
+            };
+            if acc.uid != claims.uid {
+                return Err("세션 식별자가 일치하지 않습니다. 다시 로그인해 주세요.".into());
+            }
+            (acc.effective_workspace_uid(), acc.email.clone(), acc.role.clone())
+        };
+
+        if claims.label == "mcp-tunnel" {
+            let vault = self.ensure_user_vault(&workspace_uid).await;
+            if claims.gen != vault.mcp_key_generation {
+                return Err(
+                    "차단되었거나 이전 세대의 MCP 연결 열쇠입니다. 웹 화면에서 새 열쇠를 발급해 주세요."
+                        .into(),
+                );
+            }
+        }
+
+        Ok(AuthContext {
+            caller_uid: claims.uid,
+            workspace_uid,
+            email,
+            role,
+        })
+    }
+
+    // ── Owner-Managed Closed Team Member Accounts ─────────────────
+    pub async fn list_team_members(&self, auth: &AuthContext) -> Vec<TeamMemberInfo> {
+        if self.is_supabase_auth_shield() {
+            return vec![TeamMemberInfo {
+                email: auth.email.clone(),
+                role: auth.role.clone(),
+                created_at: Utc::now().to_rfc3339(),
+                is_self: true,
+            }];
+        }
+        let guard = self.accounts.read().await;
+        let mut list: Vec<TeamMemberInfo> = guard
+            .values()
+            .filter(|a| a.effective_workspace_uid() == auth.workspace_uid)
+            .map(|a| TeamMemberInfo {
+                is_self: a.email.eq_ignore_ascii_case(&auth.email),
+                email: a.email.clone(),
+                role: a.role.clone(),
+                created_at: a.created_at.clone(),
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            (a.role != "owner")
+                .cmp(&(b.role != "owner"))
+                .then_with(|| a.email.cmp(&b.email))
+        });
+        list
+    }
+
+    pub async fn add_team_member(
+        &self,
+        auth: &AuthContext,
+        email: &str,
+        initial_password: &str,
+    ) -> Result<TeamMemberInfo, String> {
+        if !auth.is_owner() {
+            return Err("팀원 계정 추가는 오너 계정만 실행할 수 있습니다.".into());
+        }
+        if self.is_supabase_auth_shield() {
+            return Err("외부 인증(Supabase Auth) 사용 중에는 Supabase 대시보드에서 팀원을 초대해 주세요.".into());
+        }
+        let norm_email = email.trim().to_lowercase();
+        if !norm_email.contains('@') || norm_email.len() < 5 {
+            return Err("올바른 팀원 이메일 주소를 입력해 주세요.".into());
+        }
+        if initial_password.chars().count() < 8 {
+            return Err("팀원 초기 비밀번호는 8자 이상으로 설정해 주세요.".into());
+        }
+
+        let mut guard = self.accounts.write().await;
+        if guard.contains_key(&norm_email) {
+            return Err("이미 등록된 이메일 계정입니다.".into());
+        }
+        let member_uid = format!(
+            "mbr-{}",
+            &sha256_hex(&format!(
+                "{}:{}",
+                norm_email,
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ))[..16]
+        );
+        let acc = create_stored_account(
+            &norm_email,
+            initial_password,
+            &member_uid,
+            "member",
+            &auth.workspace_uid,
+        );
+        let info = TeamMemberInfo {
+            email: acc.email.clone(),
+            role: acc.role.clone(),
+            created_at: acc.created_at.clone(),
+            is_self: false,
+        };
+        guard.insert(norm_email, acc);
+        let accounts_path = self.data_dir.join("accounts.json");
+        atomic_write_verified_json(&accounts_path, &*guard).await?;
+        Ok(info)
+    }
+
+    pub async fn remove_team_member(
+        &self,
+        auth: &AuthContext,
+        target_email: &str,
+    ) -> Result<(), String> {
+        if !auth.is_owner() {
+            return Err("팀원 접근 해제는 오너 계정만 실행할 수 있습니다.".into());
+        }
+        let norm = target_email.trim().to_lowercase();
+        if norm.eq_ignore_ascii_case(&auth.email) {
+            return Err("본인(오너) 계정은 삭제할 수 없습니다.".into());
+        }
+        let mut guard = self.accounts.write().await;
+        let Some(existing) = guard.get(&norm) else {
+            return Err("해당 팀원 계정을 찾을 수 없습니다.".into());
+        };
+        if existing.effective_workspace_uid() != auth.workspace_uid || existing.role == "owner" {
+            return Err("해제할 수 없는 계정입니다.".into());
+        }
+        guard.remove(&norm);
+        let accounts_path = self.data_dir.join("accounts.json");
+        atomic_write_verified_json(&accounts_path, &*guard).await?;
+        Ok(())
+    }
+
+    // ── Hot-Swappable Encrypted Brain API Key Vault ───────────────
+    fn build_provider_public_status(
+        provider: &'static str,
+        env_var_name: &str,
+        entry: &EncryptedBrainEntry,
+    ) -> ProviderKeyPublicStatus {
+        let env_val = std::env::var(env_var_name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let env_available = env_val.is_some();
+        let has_stored = entry.sealed_value.is_some();
+
+        let (connected, source_label, masked_hint) = if has_stored && entry.enabled {
+            (true, "암호화 저장소 연결됨", entry.masked_hint.clone())
+        } else if has_stored && !entry.enabled {
+            (false, "연결 해제됨 (다시 연결 가능)", entry.masked_hint.clone())
+        } else if !entry.env_blocked {
+            if let Some(ev) = &env_val {
+                (true, "서버 환경변수 연결됨", Some(mask_key_hint(ev)))
+            } else {
+                (false, "미등록", None)
+            }
+        } else if env_available {
+            (false, "기존 환경변수 키 차단됨", None)
+        } else {
+            (false, "미등록", None)
+        };
+
+        ProviderKeyPublicStatus {
+            provider,
+            connected,
+            has_stored_key: has_stored,
+            enabled: connected,
+            env_fallback_available: env_available,
+            env_blocked: entry.env_blocked,
+            source_label,
+            masked_hint,
+            updated_at: entry.updated_at.clone(),
+            updated_by: entry.updated_by.clone(),
+        }
+    }
+
+    pub async fn get_brain_keys_public_status(&self) -> BrainKeysPublicStatus {
+        let guard = self.brain_keys.read().await;
+        BrainKeysPublicStatus {
+            gemini: Self::build_provider_public_status("gemini", "GEMINI_API_KEY", &guard.gemini),
+            claude: Self::build_provider_public_status("claude", "ANTHROPIC_API_KEY", &guard.claude),
+        }
+    }
+
+    pub async fn set_brain_api_key(
+        &self,
+        provider: &str,
+        raw_key: &str,
+        actor_email: &str,
+    ) -> Result<BrainKeysPublicStatus, String> {
+        let clean = raw_key.trim();
+        if clean.len() < 10 || clean.len() > 256 {
+            return Err("유효한 API 키를 입력해 주세요 (10~256자).".into());
+        }
+        if clean.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("API 키에 공백이나 제어 문자가 포함될 수 없습니다.".into());
+        }
+
+        let sealed = seal_vault_secret(clean, &self.session_secret)?;
+        let hint = mask_key_hint(clean);
+        let now = Utc::now().to_rfc3339();
+
+        let mut guard = self.brain_keys.write().await;
+        let slot = match provider.trim().to_ascii_lowercase().as_str() {
+            "gemini" => &mut guard.gemini,
+            "claude" | "anthropic" => &mut guard.claude,
+            _ => return Err("지원하지 않는 두뇌 제공자입니다 (gemini 또는 claude).".into()),
+        };
+        slot.sealed_value = Some(sealed);
+        slot.masked_hint = Some(hint);
+        slot.enabled = true;
+        slot.env_blocked = false;
+        slot.updated_at = Some(now);
+        slot.updated_by = Some(actor_email.to_string());
+
+        let path = self.data_dir.join("brain_vault.json");
+        atomic_write_verified_json(&path, &*guard).await?;
+        drop(guard);
+
+        Ok(self.get_brain_keys_public_status().await)
+    }
+
+    pub async fn set_brain_key_enabled(
+        &self,
+        provider: &str,
+        enabled: bool,
+        actor_email: &str,
+    ) -> Result<BrainKeysPublicStatus, String> {
+        let norm_prov = provider.trim().to_ascii_lowercase();
+        let env_name = match norm_prov.as_str() {
+            "gemini" => "GEMINI_API_KEY",
+            "claude" | "anthropic" => "ANTHROPIC_API_KEY",
+            _ => return Err("지원하지 않는 두뇌 제공자입니다.".into()),
+        };
+        let has_env = std::env::var(env_name)
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let mut guard = self.brain_keys.write().await;
+        let slot = if norm_prov == "gemini" {
+            &mut guard.gemini
+        } else {
+            &mut guard.claude
+        };
+
+        if enabled {
+            if slot.sealed_value.is_some() {
+                slot.enabled = true;
+                slot.env_blocked = false;
+            } else if has_env {
+                slot.env_blocked = false;
+            } else {
+                return Err("저장된 API 키가 없습니다. 새 API 키를 입력해 저장해 주세요.".into());
+            }
+        } else {
+            slot.enabled = false;
+            slot.env_blocked = true;
+        }
+        slot.updated_at = Some(Utc::now().to_rfc3339());
+        slot.updated_by = Some(actor_email.to_string());
+
+        let path = self.data_dir.join("brain_vault.json");
+        atomic_write_verified_json(&path, &*guard).await?;
+        drop(guard);
+
+        Ok(self.get_brain_keys_public_status().await)
+    }
+
+    pub async fn delete_brain_api_key(
+        &self,
+        provider: &str,
+        actor_email: &str,
+    ) -> Result<BrainKeysPublicStatus, String> {
+        let norm_prov = provider.trim().to_ascii_lowercase();
+        let mut guard = self.brain_keys.write().await;
+        let slot = match norm_prov.as_str() {
+            "gemini" => &mut guard.gemini,
+            "claude" | "anthropic" => &mut guard.claude,
+            _ => return Err("지원하지 않는 두뇌 제공자입니다.".into()),
+        };
+        slot.sealed_value = None;
+        slot.masked_hint = None;
+        slot.enabled = false;
+        slot.env_blocked = true;
+        slot.updated_at = Some(Utc::now().to_rfc3339());
+        slot.updated_by = Some(actor_email.to_string());
+
+        let path = self.data_dir.join("brain_vault.json");
+        atomic_write_verified_json(&path, &*guard).await?;
+        drop(guard);
+
+        Ok(self.get_brain_keys_public_status().await)
+    }
+
+    pub async fn resolve_brain_keys(&self) -> ResolvedBrainKeys {
+        let guard = self.brain_keys.read().await;
+        let resolve_one = |entry: &EncryptedBrainEntry, env_name: &str| -> (Option<String>, bool) {
+            if entry.enabled {
+                if let Some(sealed) = &entry.sealed_value {
+                    if let Ok(plain) = open_vault_secret(sealed, &self.session_secret) {
+                        if !plain.trim().is_empty() {
+                            return (Some(plain), false);
+                        }
+                    }
+                }
+            }
+            if entry.env_blocked || entry.sealed_value.is_some() {
+                return (None, true);
+            }
+            let env_val = std::env::var(env_name)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (env_val, false)
+        };
+
+        let (gemini_key, gemini_env_blocked) = resolve_one(&guard.gemini, "GEMINI_API_KEY");
+        let (claude_key, claude_env_blocked) = resolve_one(&guard.claude, "ANTHROPIC_API_KEY");
+        ResolvedBrainKeys {
+            gemini_key,
+            gemini_env_blocked,
+            claude_key,
+            claude_env_blocked,
+        }
+    }
+
+    // ── Unified Package MCP Engine & Instant MCP Key Revocation ───
+    fn format_engine_title(pkg_name: &str) -> String {
+        let head = pkg_name.split('(').next().unwrap_or(pkg_name).trim();
+        let base = head
+            .trim_end_matches(" 패키지")
+            .trim_end_matches("패키지")
+            .trim();
+        if base.ends_with("기획") {
+            format!("{}서 엔진 (11종 모두 실행)", base)
+        } else {
+            format!("{} 기획서 엔진 (11종 모두 실행)", base)
+        }
+    }
+
+    pub async fn get_active_mcp_package_id(&self, workspace_uid: &str) -> String {
+        let vault = self.ensure_user_vault(workspace_uid).await;
+        vault.active_mcp_package_id
+    }
+
+    pub async fn get_mcp_status(&self, workspace_uid: &str) -> McpEngineStatus {
+        let pkgs = self.list_packages(workspace_uid).await;
+        let vault = self.ensure_user_vault(workspace_uid).await;
+        let active_id = if pkgs.iter().any(|p| p.id == vault.active_mcp_package_id) {
+            vault.active_mcp_package_id.clone()
+        } else {
+            pkgs.first()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(default_doc_package_id)
+        };
+
+        let mut active_title = String::new();
+        let engines = pkgs
+            .into_iter()
+            .map(|p| {
+                let is_active = p.id == active_id;
+                let title = Self::format_engine_title(&p.name);
+                if is_active {
+                    active_title = title.clone();
+                }
+                McpEngineCard {
+                    package_id: p.id,
+                    engine_title: title,
+                    category_label: p.category_label,
+                    description: p.summary,
+                    templates_count: p.templates.len(),
+                    tools_count: 11,
+                    active: is_active,
+                    status_label: if is_active {
+                        "적용됨 (연결됨)"
+                    } else {
+                        "대기 중"
+                    },
+                }
+            })
+            .collect();
+
+        McpEngineStatus {
+            endpoint_ready: true,
+            active_package_id: active_id,
+            active_engine_title: active_title,
+            tools_count: 11,
+            key_generation: vault.mcp_key_generation,
+            engines,
+        }
+    }
+
+    pub async fn set_active_mcp_engine(
+        &self,
+        workspace_uid: &str,
+        package_id: &str,
+    ) -> Result<McpEngineStatus, String> {
+        let pkgs = self.list_packages(workspace_uid).await;
+        let wanted = package_id.trim();
+        if !pkgs.iter().any(|p| p.id == wanted) {
+            return Err("설치된 기획 패키지 중에서만 MCP 엔진을 선택할 수 있습니다.".into());
+        }
+        let mut vault = self.ensure_user_vault(workspace_uid).await;
+        vault.active_mcp_package_id = wanted.to_string();
+        self.save_user_vault(workspace_uid, vault).await?;
+        Ok(self.get_mcp_status(workspace_uid).await)
+    }
+
+    pub async fn issue_mcp_tunnel_token(&self, auth: &AuthContext) -> Result<(String, u32), String> {
+        let vault = self.ensure_user_vault(&auth.workspace_uid).await;
+        let gen = vault.mcp_key_generation;
+        let claims = AgentTunnelClaims {
+            uid: auth.caller_uid.clone(),
+            email: auth.email.clone(),
+            sb_access: None,
+            sb_refresh: None,
+            exp: Utc::now().timestamp() + 90 * 24 * 3600,
+            label: "mcp-tunnel".into(),
+            gen,
+        };
+        let tok = seal_tunnel_token(&claims, &self.session_secret)?;
+        Ok((tok, gen))
+    }
+
+    pub async fn revoke_all_mcp_tokens(&self, workspace_uid: &str) -> Result<u32, String> {
+        let mut vault = self.ensure_user_vault(workspace_uid).await;
+        vault.mcp_key_generation = vault.mcp_key_generation.saturating_add(1);
+        let next_gen = vault.mcp_key_generation;
+        self.save_user_vault(workspace_uid, vault).await?;
+        Ok(next_gen)
     }
 
     // ── Per-User Isolated Document & Checklist Operations ─────────
@@ -1075,7 +1661,13 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
     out
 }
 
-fn create_stored_account(email: &str, password: &str, uid: &str) -> StoredAccount {
+fn create_stored_account(
+    email: &str,
+    password: &str,
+    uid: &str,
+    role: &str,
+    workspace_uid: &str,
+) -> StoredAccount {
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
     let derived = pbkdf2_hmac_sha256(password.as_bytes(), &salt, PBKDF2_ROUNDS);
@@ -1085,6 +1677,8 @@ fn create_stored_account(email: &str, password: &str, uid: &str) -> StoredAccoun
         salt_b64: URL_SAFE_NO_PAD.encode(salt),
         pbkdf2_b64: URL_SAFE_NO_PAD.encode(derived),
         created_at: Utc::now().to_rfc3339(),
+        role: role.to_string(),
+        workspace_uid: workspace_uid.to_string(),
     }
 }
 
@@ -1288,5 +1882,7 @@ fn seeded_cleanroom_vault(uid: &str) -> UserVault {
         ],
         todos,
         custom_packages: Vec::new(),
+        active_mcp_package_id: default_doc_package_id(),
+        mcp_key_generation: 0,
     }
 }

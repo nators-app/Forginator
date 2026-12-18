@@ -5,12 +5,12 @@ mod tunnel_seal;
 mod ui;
 
 use ai_brain::{
-    brain_catalog_status, parse_ai_json_output, run_ontology_review, BrainProfileReq,
-    SanitizedBrainProfile,
+    brain_catalog_status_live, invalidate_brain_catalog_cache, parse_ai_json_output,
+    run_ontology_review, BrainProfileReq, SanitizedBrainProfile,
 };
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -30,9 +30,9 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use store::{compute_doc_counts, AppStore};
+use store::{compute_doc_counts, AppStore, AuthContext};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tunnel_seal::{check_supabase_key_safety, seal_tunnel_token, AgentTunnelClaims};
+use tunnel_seal::check_supabase_key_safety;
 
 const SESSION_COOKIE_NAME: &str = "forgi_session";
 
@@ -237,6 +237,13 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/templates", get(api_templates))
         .route("/api/packages", get(api_get_packages).post(api_install_package))
         .route("/api/brain/catalog", get(api_brain_catalog))
+        .route("/api/brain/keys", get(api_get_brain_keys).post(api_set_brain_key))
+        .route(
+            "/api/brain/keys/:provider",
+            patch(api_toggle_brain_key).delete(api_delete_brain_key),
+        )
+        .route("/api/team/members", get(api_list_team_members).post(api_add_team_member))
+        .route("/api/team/members/:email", delete(api_remove_team_member))
         .route("/api/workspace", get(api_workspace))
         .route("/api/prd/import", post(api_prd_import))
         .route("/api/docs/:id", delete(api_delete_doc))
@@ -248,7 +255,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/jobs/enqueue/:doc_id", post(api_enqueue_job))
         .route("/api/jobs/poll", get(api_poll_job))
         .route("/api/jobs/:job_id/complete", post(api_complete_job))
+        .route("/api/mcp/status", get(api_mcp_status))
+        .route("/api/mcp/engine", post(api_set_mcp_engine))
         .route("/api/mcp/token", post(api_issue_mcp_token))
+        .route("/api/mcp/revoke", post(api_revoke_mcp_tokens))
         .route("/mcp", post(api_mcp_endpoint))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -372,7 +382,7 @@ async fn asset_hero() -> Response {
 }
 
 // ── Auth Helpers ──────────────────────────────────────────────
-fn extract_auth(st: &ServerState, headers: &HeaderMap) -> Result<(String, String), Response> {
+async fn extract_auth(st: &ServerState, headers: &HeaderMap) -> Result<AuthContext, Response> {
     if let Some(auth_hdr) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -380,7 +390,8 @@ fn extract_auth(st: &ServerState, headers: &HeaderMap) -> Result<(String, String
         if let Some(tok) = auth_hdr.strip_prefix("Bearer ") {
             return st
                 .store
-                .verify_session_token(tok.trim())
+                .verify_auth_token(tok.trim())
+                .await
                 .map_err(|msg| json_err(StatusCode::UNAUTHORIZED, &msg));
         }
     }
@@ -390,7 +401,8 @@ fn extract_auth(st: &ServerState, headers: &HeaderMap) -> Result<(String, String
             if let Some(val) = trimmed.strip_prefix(&format!("{}=", SESSION_COOKIE_NAME)) {
                 return st
                     .store
-                    .verify_session_token(val)
+                    .verify_auth_token(val)
+                    .await
                     .map_err(|msg| json_err(StatusCode::UNAUTHORIZED, &msg));
             }
         }
@@ -450,7 +462,9 @@ async fn api_login(
                 [(header::SET_COOKIE, cookie)],
                 Json(json!({
                     "uid": sess.uid,
+                    "workspace_uid": sess.workspace_uid,
                     "email": sess.email,
+                    "role": sess.role,
                     "auth_provider": sess.auth_provider,
                     "closed_vault_locked": gate.closed_vault_locked
                 })),
@@ -483,7 +497,9 @@ async fn api_signup(
                 [(header::SET_COOKIE, cookie)],
                 Json(json!({
                     "uid": sess.uid,
+                    "workspace_uid": sess.workspace_uid,
                     "email": sess.email,
+                    "role": sess.role,
                     "auth_provider": sess.auth_provider,
                     "closed_vault_locked": gate_after.closed_vault_locked,
                     "message": message
@@ -502,7 +518,7 @@ async fn api_logout(State(st): State<ServerState>) -> Response {
 }
 
 async fn api_me(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    let (uid, email) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -513,21 +529,23 @@ async fn api_me(State(st): State<ServerState>, headers: HeaderMap) -> Response {
     };
     let gate = st.store.auth_gate_status().await;
     Json(json!({
-        "uid": uid,
-        "email": email,
+        "uid": auth.caller_uid,
+        "workspace_uid": auth.workspace_uid,
+        "email": auth.email,
+        "role": auth.role,
         "auth_provider": provider,
         "closed_vault_locked": gate.closed_vault_locked
     }))
     .into_response()
 }
 
-// ── Packages, Brain Catalog & Workspace Routes ────────────────
+// ── Packages, Brain Catalog, Hot-Swappable Keys & Team Routes ──
 async fn api_templates(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    let packages = st.store.list_packages(&uid).await;
+    let packages = st.store.list_packages(&auth.workspace_uid).await;
     Json(json!({
         "packages": packages,
         "templates": all_templates(),
@@ -538,11 +556,11 @@ async fn api_templates(State(st): State<ServerState>, headers: HeaderMap) -> Res
 }
 
 async fn api_get_packages(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    let packages = st.store.list_packages(&uid).await;
+    let packages = st.store.list_packages(&auth.workspace_uid).await;
     Json(json!({
         "packages": packages,
         "sample_package_json": sample_custom_package_json()
@@ -555,29 +573,188 @@ async fn api_install_package(
     headers: HeaderMap,
     Json(raw_pkg): Json<SpecPackage>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    match st.store.install_custom_package(&uid, raw_pkg).await {
+    match st
+        .store
+        .install_custom_package(&auth.workspace_uid, raw_pkg)
+        .await
+    {
         Ok(pkg) => (StatusCode::CREATED, Json(pkg)).into_response(),
         Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
     }
 }
 
-async fn api_brain_catalog(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    if let Err(r) = extract_auth(&st, &headers) {
-        return r;
-    }
-    Json(brain_catalog_status()).into_response()
+#[derive(Deserialize, Default)]
+struct CatalogQuery {
+    refresh: Option<String>,
 }
 
-async fn api_workspace(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+async fn api_brain_catalog(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<CatalogQuery>,
+) -> Response {
+    if let Err(r) = extract_auth(&st, &headers).await {
+        return r;
+    }
+    let force = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let keys = st.store.resolve_brain_keys().await;
+    let cat = brain_catalog_status_live(&st.store.http, &keys, force).await;
+    Json(cat).into_response()
+}
+
+async fn api_get_brain_keys(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    if let Err(r) = extract_auth(&st, &headers).await {
+        return r;
+    }
+    Json(st.store.get_brain_keys_public_status().await).into_response()
+}
+
+#[derive(Deserialize)]
+struct SetBrainKeyReq {
+    provider: String,
+    api_key: String,
+}
+
+async fn api_set_brain_key(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<SetBrainKeyReq>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    match st.store.list_docs_and_todos(&uid).await {
+    match st
+        .store
+        .set_brain_api_key(&req.provider, &req.api_key, &auth.email)
+        .await
+    {
+        Ok(status) => {
+            invalidate_brain_catalog_cache().await;
+            Json(status).into_response()
+        }
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+#[derive(Deserialize)]
+struct ToggleBrainKeyReq {
+    enabled: bool,
+}
+
+async fn api_toggle_brain_key(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(req): Json<ToggleBrainKeyReq>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st
+        .store
+        .set_brain_key_enabled(&provider, req.enabled, &auth.email)
+        .await
+    {
+        Ok(status) => {
+            invalidate_brain_catalog_cache().await;
+            Json(status).into_response()
+        }
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_delete_brain_key(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st.store.delete_brain_api_key(&provider, &auth.email).await {
+        Ok(status) => {
+            invalidate_brain_catalog_cache().await;
+            Json(status).into_response()
+        }
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_list_team_members(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let members = st.store.list_team_members(&auth).await;
+    Json(json!({
+        "is_owner": auth.is_owner(),
+        "members": members
+    }))
+    .into_response()
+}
+
+async fn api_add_team_member(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<AuthReq>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !auth.is_owner() {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "팀원 계정 추가는 오너 계정만 실행할 수 있습니다.",
+        );
+    }
+    match st
+        .store
+        .add_team_member(&auth, &req.email, &req.password)
+        .await
+    {
+        Ok(member) => (StatusCode::CREATED, Json(member)).into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_remove_team_member(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Path(email): Path<String>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !auth.is_owner() {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "팀원 접근 해제는 오너 계정만 실행할 수 있습니다.",
+        );
+    }
+    match st.store.remove_team_member(&auth, &email).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_workspace(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st.store.list_docs_and_todos(&auth.workspace_uid).await {
         Ok((docs, todos)) => {
             let (all, none, by_doc) = compute_doc_counts(&docs, &todos);
             let enriched_docs = docs
@@ -617,7 +794,7 @@ async fn api_workspace(State(st): State<ServerState>, headers: HeaderMap) -> Res
                 "unassigned": none,
                 "docs": enriched_docs,
                 "todos": todos,
-                "jobs": st.store.list_cli_jobs(&uid).await
+                "jobs": st.store.list_cli_jobs(&auth.workspace_uid).await
             }))
             .into_response()
         }
@@ -637,7 +814,7 @@ async fn api_prd_import(
     headers: HeaderMap,
     Json(req): Json<ImportReq>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -646,7 +823,12 @@ async fn api_prd_import(
     }
     match st
         .store
-        .upsert_prd_markdown_with_package(&uid, req.file_name, &req.text, req.package_id)
+        .upsert_prd_markdown_with_package(
+            &auth.workspace_uid,
+            req.file_name,
+            &req.text,
+            req.package_id,
+        )
         .await
     {
         Ok((doc, added, updated)) => Json(json!({
@@ -666,11 +848,11 @@ async fn api_delete_doc(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    match st.store.delete_doc(&uid, id).await {
+    match st.store.delete_doc(&auth.workspace_uid, id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(msg) => json_err(StatusCode::NOT_FOUND, &msg),
     }
@@ -681,11 +863,11 @@ async fn api_export_doc(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    match st.store.export_doc_markdown(&uid, id).await {
+    match st.store.export_doc_markdown(&auth.workspace_uid, id).await {
         Ok((title, md)) => {
             let safe = title.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
             (
@@ -717,13 +899,19 @@ async fn api_add_todo(
     headers: HeaderMap,
     Json(req): Json<AddTodoReq>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
     match st
         .store
-        .add_todo(&uid, req.doc_id, &req.title, req.due_date, req.kind.as_deref())
+        .add_todo(
+            &auth.workspace_uid,
+            req.doc_id,
+            &req.title,
+            req.due_date,
+            req.kind.as_deref(),
+        )
         .await
     {
         Ok(rec) => (StatusCode::CREATED, Json(rec)).into_response(),
@@ -743,11 +931,15 @@ async fn api_patch_todo(
     Path(id): Path<i64>,
     Json(req): Json<PatchTodoReq>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    match st.store.patch_todo(&uid, id, req.is_done, req.note).await {
+    match st
+        .store
+        .patch_todo(&auth.workspace_uid, id, req.is_done, req.note)
+        .await
+    {
         Ok(rec) => Json(rec).into_response(),
         Err(msg) => json_err(StatusCode::NOT_FOUND, &msg),
     }
@@ -758,11 +950,11 @@ async fn api_delete_todo(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    match st.store.delete_todo(&uid, id).await {
+    match st.store.delete_todo(&auth.workspace_uid, id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(msg) => json_err(StatusCode::NOT_FOUND, &msg),
     }
@@ -783,7 +975,7 @@ async fn api_ox_decide(
     headers: HeaderMap,
     Json(req): Json<OxDecideReq>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -795,7 +987,7 @@ async fn api_ox_decide(
     match st
         .store
         .decide_ox_item(
-            &uid,
+            &auth.workspace_uid,
             req.doc_id,
             &req.proposal_id,
             &req.item_id,
@@ -816,11 +1008,15 @@ async fn api_ai_review(
     Path(doc_id): Path<i64>,
     maybe_profile: Option<Json<BrainProfileReq>>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    let packet = match st.store.build_doc_ontology_packet(&uid, doc_id).await {
+    let packet = match st
+        .store
+        .build_doc_ontology_packet(&auth.workspace_uid, doc_id)
+        .await
+    {
         Ok(p) => p,
         Err(msg) => return json_err(StatusCode::NOT_FOUND, &msg),
     };
@@ -828,8 +1024,14 @@ async fn api_ai_review(
     let profile = maybe_profile.map(|Json(p)| p).unwrap_or_default();
     let prop_id = format!("ox-{}", Utc::now().timestamp_millis());
     let now = Utc::now().to_rfc3339();
-    let proposal = run_ontology_review(&st.store.http, &packet, &prop_id, &now, &profile).await;
-    match st.store.save_ox_proposal(&uid, proposal).await {
+    let keys = st.store.resolve_brain_keys().await;
+    let proposal =
+        run_ontology_review(&st.store.http, &keys, &packet, &prop_id, &now, &profile).await;
+    match st
+        .store
+        .save_ox_proposal(&auth.workspace_uid, proposal)
+        .await
+    {
         Ok(saved) => Json(saved).into_response(),
         Err(msg) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &msg),
     }
@@ -842,23 +1044,27 @@ async fn api_enqueue_job(
     Path(doc_id): Path<i64>,
     maybe_profile: Option<Json<BrainProfileReq>>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
     let profile = maybe_profile.map(|Json(p)| p).unwrap_or_default();
-    match st.store.enqueue_cli_job(&uid, doc_id, profile).await {
+    match st
+        .store
+        .enqueue_cli_job(&auth.workspace_uid, doc_id, profile)
+        .await
+    {
         Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
         Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
     }
 }
 
 async fn api_poll_job(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    match st.store.poll_next_cli_job(&uid).await {
+    match st.store.poll_next_cli_job(&auth.workspace_uid).await {
         Some(job) => Json(json!({ "job": job })).into_response(),
         None => Json(json!({ "job": Value::Null })).into_response(),
     }
@@ -877,11 +1083,11 @@ async fn api_complete_job(
     Path(job_id): Path<String>,
     Json(req): Json<CompleteJobReq>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    let jobs = st.store.list_cli_jobs(&uid).await;
+    let jobs = st.store.list_cli_jobs(&auth.workspace_uid).await;
     let Some(target) = jobs.into_iter().find(|j| j.job_id == job_id) else {
         return json_err(StatusCode::NOT_FOUND, "해당 작업 ID를 찾을 수 없습니다.");
     };
@@ -910,7 +1116,7 @@ async fn api_complete_job(
 
     match st
         .store
-        .complete_cli_job(&uid, &job_id, proposal, req.error)
+        .complete_cli_job(&auth.workspace_uid, &job_id, proposal, req.error)
         .await
     {
         Ok(done) => Json(done).into_response(),
@@ -918,22 +1124,66 @@ async fn api_complete_job(
     }
 }
 
-// ── Remote Streamable HTTP MCP Connector Routes ───────────────
-async fn api_issue_mcp_token(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    let (uid, email) = match extract_auth(&st, &headers) {
+// ── Unified Package MCP Engine & Remote Streamable HTTP Connector ──
+async fn api_mcp_status(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    let claims = AgentTunnelClaims {
-        uid,
-        email,
-        sb_access: None,
-        sb_refresh: None,
-        exp: Utc::now().timestamp() + 90 * 24 * 3600,
-        label: "mcp-tunnel".into(),
+    Json(st.store.get_mcp_status(&auth.workspace_uid).await).into_response()
+}
+
+#[derive(Deserialize)]
+struct SetMcpEngineReq {
+    package_id: String,
+}
+
+async fn api_set_mcp_engine(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<SetMcpEngineReq>,
+) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
     };
-    match seal_tunnel_token(&claims, &st.store.session_secret) {
-        Ok(tok) => Json(json!({ "token": tok, "expires_in_days": 90 })).into_response(),
+    match st
+        .store
+        .set_active_mcp_engine(&auth.workspace_uid, &req.package_id)
+        .await
+    {
+        Ok(status) => Json(status).into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn api_issue_mcp_token(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st.store.issue_mcp_tunnel_token(&auth).await {
+        Ok((tok, gen)) => Json(json!({
+            "token": tok,
+            "key_generation": gen,
+            "expires_in_days": 90
+        }))
+        .into_response(),
+        Err(msg) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
+}
+
+async fn api_revoke_mcp_tokens(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    let auth = match extract_auth(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st.store.revoke_all_mcp_tokens(&auth.workspace_uid).await {
+        Ok(next_gen) => Json(json!({
+            "status": "revoked",
+            "key_generation": next_gen
+        }))
+        .into_response(),
         Err(msg) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &msg),
     }
 }
@@ -943,11 +1193,11 @@ async fn api_mcp_endpoint(
     headers: HeaderMap,
     Json(rpc): Json<JsonRpcRequest>,
 ) -> Response {
-    let (uid, _) = match extract_auth(&st, &headers) {
+    let auth = match extract_auth(&st, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    match handle_mcp_rpc(&st.store, &uid, rpc).await {
+    match handle_mcp_rpc(&st.store, &auth.workspace_uid, rpc).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -1104,6 +1354,7 @@ fn flag_val(args: &[String], name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_brain::is_safe_model_identifier;
 
     #[tokio::test]
     async fn closed_vault_blocks_unauthenticated_probes_and_second_signup() {
@@ -1262,22 +1513,38 @@ mod tests {
         assert_eq!(pkt.package_id, "web-service");
         assert!(pkt.compiled_system_prompt.contains("웹 · 앱 서비스 패키지"));
 
-        // 3단 두뇌 프로필(Claude Extreme / Max 및 Gemini High) 정규화 검증
-        let claude_ext = SanitizedBrainProfile::from_req(&BrainProfileReq {
-            family: "claude".into(),
-            model: "claude-opus-4-6".into(),
+        // 3단 두뇌 프로필(Gemini 4 원소 세대 및 Claude 5.5 / Fable 5.2) 정규화 검증
+        let gemini_neon = SanitizedBrainProfile::from_req(&BrainProfileReq {
+            family: "gemini".into(),
+            model: "gemini-4-neon".into(),
             effort: "extreme".into(),
         });
-        assert_eq!(claude_ext.cli_model_arg, "opus");
-        assert_eq!(claude_ext.cli_effort_arg, "xhigh");
+        assert_eq!(gemini_neon.api_model_id, "gemini-4-neon");
+        assert_eq!(gemini_neon.agy_model_arg, "gemini-4-neon-xhigh");
 
-        let claude_max = SanitizedBrainProfile::from_req(&BrainProfileReq {
+        let gemini_argon = SanitizedBrainProfile::from_req(&BrainProfileReq {
+            family: "gemini".into(),
+            model: "gemini-4-argon".into(),
+            effort: "high".into(),
+        });
+        assert_eq!(gemini_argon.api_model_id, "gemini-4-argon");
+
+        let claude_fable = SanitizedBrainProfile::from_req(&BrainProfileReq {
             family: "claude".into(),
-            model: "opusplan".into(),
+            model: "claude-fable-5-2".into(),
+            effort: "extreme".into(),
+        });
+        assert_eq!(claude_fable.cli_model_arg, "fable");
+        assert_eq!(claude_fable.cli_effort_arg, "xhigh");
+
+        let claude_opus = SanitizedBrainProfile::from_req(&BrainProfileReq {
+            family: "claude".into(),
+            model: "claude-opus-5-5".into(),
             effort: "max".into(),
         });
-        assert_eq!(claude_max.cli_model_arg, "opusplan");
-        assert_eq!(claude_max.cli_effort_arg, "max");
+        assert_eq!(claude_opus.cli_model_arg, "opus");
+        assert_eq!(claude_opus.cli_effort_arg, "max");
+        assert!(!is_safe_model_identifier("--evil-flag"));
 
         let (bob_docs, _) = store.list_docs_and_todos(&bob.uid).await.unwrap();
         assert!(!bob_docs.iter().any(|d| d.title.contains("앨리스 전용")));
@@ -1383,6 +1650,173 @@ mod tests {
             .await
             .unwrap();
         assert!(exported_md.contains("하단 4탭 48px"));
+
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn brain_key_hotswap_unified_mcp_engine_revocation_and_team_auth_work() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "forginator_hotswap_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(3)
+        ));
+        let secret = b"forginator-hotswap-vault-32byte-seal!!".to_vec();
+        let store =
+            AppStore::new_with_policy(None, None, secret, tmp_dir.clone(), false).await;
+
+        // 1) 오너 최초 가입 후 외부 공개 가입 잠금 확인
+        let (Some(owner_sess), _) = store
+            .signup("lead@forgi.private", "LeadOwnerPass123", "ip-lead")
+            .await
+            .unwrap()
+        else {
+            panic!("owner session expected");
+        };
+        let owner_auth = store
+            .verify_auth_token(&owner_sess.session_cookie)
+            .await
+            .unwrap();
+        assert!(owner_auth.is_owner());
+
+        // 2) 암호화 API 키 핫스왑 저장 · 디스크 평문 무노출 · 연결 해제 · 삭제 검증
+        let synthetic_gem = "test-gem-synthetic-alpha-99887766";
+        let st_after_save = store
+            .set_brain_api_key("gemini", synthetic_gem, &owner_auth.email)
+            .await
+            .unwrap();
+        assert!(st_after_save.gemini.connected);
+        assert_eq!(
+            st_after_save.gemini.masked_hint.as_deref(),
+            Some("test••••7766")
+        );
+
+        let vault_disk_raw = tokio::fs::read_to_string(tmp_dir.join("brain_vault.json"))
+            .await
+            .unwrap();
+        assert!(
+            !vault_disk_raw.contains(synthetic_gem),
+            "raw API key must never appear in plaintext on disk"
+        );
+        assert_eq!(
+            store.resolve_brain_keys().await.gemini_key.as_deref(),
+            Some(synthetic_gem)
+        );
+
+        // 연결 해제(일시 중지) 시 즉시 None 및 env_blocked 활성화
+        let st_disabled = store
+            .set_brain_key_enabled("gemini", false, &owner_auth.email)
+            .await
+            .unwrap();
+        assert!(!st_disabled.gemini.connected);
+        let resolved_disabled = store.resolve_brain_keys().await;
+        assert!(resolved_disabled.gemini_key.is_none());
+        assert!(resolved_disabled.gemini_env_blocked);
+
+        // 다시 연결 시 복원
+        let st_reenabled = store
+            .set_brain_key_enabled("gemini", true, &owner_auth.email)
+            .await
+            .unwrap();
+        assert!(st_reenabled.gemini.connected);
+        assert_eq!(
+            store.resolve_brain_keys().await.gemini_key.as_deref(),
+            Some(synthetic_gem)
+        );
+
+        // 키 영구 삭제 시 암호문까지 완전 제거
+        let st_deleted = store
+            .delete_brain_api_key("gemini", &owner_auth.email)
+            .await
+            .unwrap();
+        assert!(!st_deleted.gemini.connected);
+        assert!(!st_deleted.gemini.has_stored_key);
+        assert!(store.resolve_brain_keys().await.gemini_key.is_none());
+
+        // 3) 통합 MCP 패키지 엔진 전환 검증 (11종 도구 일괄 연결)
+        let mcp0 = store.get_mcp_status(&owner_auth.workspace_uid).await;
+        assert_eq!(mcp0.active_package_id, "game-studio");
+        assert!(mcp0.active_engine_title.contains("11종 모두 실행"));
+
+        let mcp1 = store
+            .set_active_mcp_engine(&owner_auth.workspace_uid, "web-service")
+            .await
+            .unwrap();
+        assert_eq!(mcp1.active_package_id, "web-service");
+
+        let mindset_res = handle_mcp_rpc(
+            &store,
+            &owner_auth.workspace_uid,
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(10)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "ontology_get_mindset",
+                    "arguments": {}
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let mindset_txt = mindset_res.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(mindset_txt.contains("web-service"));
+
+        // 4) 전용 MCP 연결 열쇠 발급 및 유출 시 즉시 일괄 차단 검증
+        let (mcp_tok, gen0) = store.issue_mcp_tunnel_token(&owner_auth).await.unwrap();
+        assert_eq!(gen0, 0);
+        assert!(store.verify_auth_token(&mcp_tok).await.is_ok());
+
+        let gen1 = store
+            .revoke_all_mcp_tokens(&owner_auth.workspace_uid)
+            .await
+            .unwrap();
+        assert_eq!(gen1, 1);
+        assert!(
+            store.verify_auth_token(&mcp_tok).await.is_err(),
+            "revoked MCP token must immediately fail verification"
+        );
+        // 웹 로그인 세션 쿠키는 그대로 유지되어야 함
+        assert!(store
+            .verify_auth_token(&owner_sess.session_cookie)
+            .await
+            .is_ok());
+
+        // 5) 오너 초대 기반 인증 팀원 공동 작업 및 즉시 접근 해제 검증
+        let added_member = store
+            .add_team_member(&owner_auth, "designer@forgi.private", "TeammatePass123")
+            .await
+            .unwrap();
+        assert_eq!(added_member.role, "member");
+
+        let member_sess = store
+            .login("designer@forgi.private", "TeammatePass123", "ip-team")
+            .await
+            .unwrap();
+        let member_auth = store
+            .verify_auth_token(&member_sess.session_cookie)
+            .await
+            .unwrap();
+        assert!(!member_auth.is_owner());
+        assert_eq!(member_auth.workspace_uid, owner_auth.workspace_uid);
+
+        // 팀원은 다른 팀원을 추가하거나 오너를 삭제할 수 없어야 함
+        assert!(store
+            .remove_team_member(&member_auth, "lead@forgi.private")
+            .await
+            .is_err());
+
+        // 오너가 팀원 접근을 해제하면 기존 쿠키까지 즉시 차단되어야 함
+        store
+            .remove_team_member(&owner_auth, "designer@forgi.private")
+            .await
+            .unwrap();
+        assert!(store
+            .verify_auth_token(&member_sess.session_cookie)
+            .await
+            .is_err());
 
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }

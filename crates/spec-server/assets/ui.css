@@ -227,6 +227,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   height: 8px;
   border-radius: 50%;
   background: var(--accent);
+  flex-shrink: 0;
 }
 
 /* ── Login / Closed-Vault Setup Split ── */
@@ -686,6 +687,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .tag.pending {
   background: var(--warn-soft);
@@ -825,11 +828,158 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   margin-top: 12px;
 }
 
-/* ── MCP Panel ── */
+/* ── Brain Key Vault · Unified MCP Engine · Team Management Panel ── */
+.mcp-block {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+  margin-top: 20px;
+}
+
+.mcp-block:first-of-type {
+  margin-top: 4px;
+}
+
+.mcp-block-head {
+  margin-bottom: 12px;
+}
+
+.mcp-block-head h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.mcp-block-head .hint {
+  margin: 0;
+}
+
+.engine-list {
+  display: grid;
+  gap: 10px;
+}
+
+.engine-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: var(--radius-ctrl);
+  background: var(--bg);
+}
+
+.engine-card.active {
+  border-color: var(--accent);
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+}
+
+.engine-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.engine-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.engine-title-row strong {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.engine-desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-sec);
+}
+
+.engine-status-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 6px 14px;
+  border-radius: var(--radius-ctrl);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.key-vault-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+.key-card {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--bg);
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.key-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.key-card-top strong {
+  display: block;
+  font-size: 15px;
+}
+
+.key-models-sub {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.key-meta-line {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.key-card input {
+  width: 100%;
+}
+
+.key-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mcp-gen-inline {
+  margin: 0;
+}
+
 .mcp-token-panel {
-  margin-bottom: 20px;
+  margin-top: 14px;
   display: grid;
   gap: 12px;
+}
+
+.token-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .code-block {
@@ -842,33 +992,38 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   margin: 0;
 }
 
-.mcp-test-section {
-  border-top: 1px solid var(--line);
-  padding-top: 16px;
-}
-
-.mcp-test-section h3 {
-  margin: 0 0 10px;
-  font-size: 16px;
-  font-weight: 600;
-}
-
-.mcp-test-bar {
+.team-list {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 12px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;
-  margin-bottom: 12px;
 }
 
-.console-out {
-  padding: 14px;
-  background: var(--bg);
+.team-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius-ctrl);
-  max-height: 360px;
-  overflow: auto;
-  font-size: 12.5px;
-  margin: 0;
+  background: var(--bg);
+}
+
+.team-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.team-add-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto;
+  gap: 8px;
 }
 
 .alert {
@@ -881,10 +1036,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 /* ── Tablet Breakpoint (<= 1024px) ── */
 @media (max-width: 1024px) {
-  .split-editor, .ox-diff {
+  .split-editor, .ox-diff, .key-vault-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .brain-grid {
+  .brain-grid, .team-add-form {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -1010,11 +1165,25 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     min-height: 260px;
   }
 
-  .todo-add-form {
+  .todo-add-form,
+  .team-add-form {
     grid-template-columns: minmax(0, 1fr);
   }
-  .mcp-test-bar {
+  .engine-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .engine-card button,
+  .engine-status-pill {
+    width: 100%;
+  }
+  .key-actions {
+    display: grid;
     grid-template-columns: minmax(0, 1fr);
+  }
+  .key-actions button {
+    width: 100%;
   }
 
   .brain-actions {

@@ -22,8 +22,8 @@ GitHub 저장소(`https://github.com/nators-app/Forginator`)의 `main` 브랜치
 | `DATA_DIR` | 권장 | 영구 디스크 볼륨 경로 |
 | `ALLOW_SIGNUP` | 권장 | 기본 `false` (첫 오너 1인 등록 즉시 외부 임의 가입 영구 잠금) |
 | `OWNER_EMAIL` | 선택 | 오너 계정 이메일을 특정 주소 하나로 고정할 때 지정 |
-| `GEMINI_API_KEY` | 선택 | 서버 Gemini 두뇌(3.1 Pro / 3 Flash / 2.5 Pro / 2.5 Flash) 실행용 키 |
-| `ANTHROPIC_API_KEY` | 선택 | 서버 Claude 두뇌(Opus 4.6 / Sonnet 4.6 / Haiku 4.5) 실행용 키 |
+| `GEMINI_API_KEY` | 선택 | 서버 Gemini 4 원소 계열(Carbon / Neon / Argon / Hydrogen) 실행 및 실시간 모델 동기화용 키 |
+| `ANTHROPIC_API_KEY` | 선택 | 서버 Claude 5.5 / Fable 5.2 실행 및 실시간 모델 동기화용 키 |
 | `PREFER_CLI_BRAIN` | 선택 | 서버에 설치된 `gemini` / `claude` CLI 프로세스를 우선 호출할 때 `true` (1GB 소형 서버는 `false` 권장) |
 
 ## 3. 도메인 기동 후 확인 순서

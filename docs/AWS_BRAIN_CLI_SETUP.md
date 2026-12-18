@@ -45,7 +45,25 @@ sudo chown root:forgi /etc/forginator/brain.env
 sudo chmod 640 /etc/forginator/brain.env
 ```
 
-> **1GB 메모리 소형 서버 운영 팁:** `GEMINI_API_KEY`와 `ANTHROPIC_API_KEY`만 위 파일에 넣어 두면(`PREFER_CLI_BRAIN=false`), Node.js 런타임을 띄우지 않고도 4MB 순정 Rust 서버가 직접 Gemini 3/2.5 API와 Claude Extended Thinking API를 호출하므로 추가 메모리가 거의 들지 않습니다.
+> **1GB 메모리 소형 서버 운영 팁:** `GEMINI_API_KEY`와 `ANTHROPIC_API_KEY`만 설정해 두면(`PREFER_CLI_BRAIN=false`), Node.js 런타임을 띄우지 않고도 순정 Rust 서버가 직접 Gemini 4 원소 모델 API와 Claude 5.5 / Fable 5.2 API를 호출하므로 추가 메모리가 거의 들지 않습니다.
+
+---
+
+## 2-2. 서버 재배포·버전 업데이트 없이 웹에서 API 키 즉시 교체 · 연결 해제 · 삭제하기
+
+운영 중 AWS 서버의 API 키가 유출되었거나 새 키로 재발급받았을 때, SSH로 서버에 접속해 `brain.env`를 고치거나 프로그램을 다시 빌드할 필요가 없습니다.
+
+1. 오너(또는 오너가 등록한 인증 팀원) 계정으로 로그인한 뒤 **`두뇌 · MCP 연결`** 탭을 엽니다.
+2. **`서버 두뇌 API 키 관리`** 구역에서 **Gemini** 또는 **Claude** 카드에 재발급받은 새 API 키를 입력하고 **`저장 및 적용`**을 누릅니다.
+   - 입력한 키는 서버의 `MCP_TUNNEL_SECRET`에서 파생된 암호화·무결성 서브키와 16바이트 난수로 봉인(`bvk_...`)되어 `DATA_DIR/brain_vault.json`에 암호문으로만 기록됩니다(디스크 평문 0바이트).
+   - 브라우저 화면에는 절대 원본 키가 다시 내려오지 않고 `앞4자••••뒤4자` 마스킹 상태만 표시됩니다.
+3. **긴급 유출 대응:**
+   - **`연결 해제`:** 저장된 키를 지우지 않고 즉시 비활성화하며, 서버의 `/etc/forginator/brain.env`에 들어 있던 기존 환경변수 키 폴백까지 동시에 차단합니다(`env_blocked = true`).
+   - **`키 삭제`:** 암호화 저장소의 키를 영구 삭제하고 기존 환경변수 키도 차단된 상태로 유지합니다. 새 키를 입력해 저장하기 전까지 이전 키는 절대 호출되지 않습니다.
+   - **`기존 발급 열쇠 일괄 차단`:** 외부 CLI나 모바일 커넥터용으로 발급했던 `agw_...` 전용 MCP 열쇠도 세대 번호를 올려 한 번에 무효화할 수 있습니다.
+4. **인증 팀원 계정 관리:**
+   - 외부 공개 가입(`/api/auth/signup`)은 첫 오너 등록 이후 `403 Forbidden`으로 잠겨 있습니다.
+   - 오너 계정만 `두뇌 · MCP 연결` 하단의 **`인증된 팀원 계정 관리`**에서 팀원 이메일과 초기 비밀번호를 등록하거나 **`접근 해제`**를 눌러 세션을 즉시 회수할 수 있습니다.
 
 ---
 
@@ -81,10 +99,10 @@ which claude
 
 Forginator의 `ai_brain.rs`는 명령어 주입(Command Injection)을 막기 위해 셸(`sh -c`)을 절대 쓰지 않고, 화이트리스트를 통과한 모델·강도 값만 배열 인자로 넘기며 기획서 본문은 표준 입력(`stdin`) 파이프로만 전달합니다.
 
-| 웹 대분류 | 웹 중분류 (모델 드롭박스) | 웹 소분류 (추론 강도) | 서버 내부 실행 규격 |
+| 웹 대분류 | 웹 중분류 (모델 드롭박스 · API 실시간 병합 지원) | 웹 소분류 (추론 강도) | 서버 내부 실행 규격 |
 | --- | --- | --- | --- |
-| `Gemini` | `Gemini 3.1 Pro` / `Gemini 3 Flash` / `Gemini 2.5 Pro` / `Gemini 2.5 Flash` | `Low` · `Middle` · `High` | `gemini --model <모델ID> -p ...` (API 모드 시 `thinkingLevel` / `thinkingBudget` 자동 매핑) |
-| `Claude` | `Claude Opus 4.6` (`opus`) / `Claude Sonnet 4.6` (`sonnet`) / `Claude OpusPlan` (`opusplan`) / `Claude Haiku 4.5` (`haiku`) | `Low` (`low`) · `Middle` (`medium`) · `High` (`high`) · `Extreme` (`xhigh` + `ultrathink`) · `Max` (`max` / 32k Thinking) | `claude -p --model <별칭> --effort <강도> --output-format text` (`stdin` 격리 전달) |
+| `Gemini` | `Gemini 4 Carbon` (`gemini-4-carbon`) · `Gemini 4 Neon` (`gemini-4-neon`) · `Gemini 4 Argon` (`gemini-4-argon`) · `Gemini 4 Hydrogen` (`gemini-4-hydrogen`) · `Gemini Helium` · `Gemini 3.5 Flash` | `Low` · `Middle` · `High` · `Extreme` (`xhigh`) | `agy -p --model gemini-4-neon-high --effort high` 또는 `gemini --model <모델ID> -p` (API 모드 시 `thinkingLevel: LOW..XHIGH` + `/v1beta/models` 실시간 조회) |
+| `Claude` | `Claude Fable 5.2` (`fable`) · `Claude Opus 5.5` (`opus`) · `Claude Sonnet 5.5` (`sonnet`) · `Claude Haiku 5.5` (`haiku`) · `Claude OpusPlan` (`opusplan`) | `Low` (`low`) · `Middle` (`medium`) · `High` (`high`) · `Extreme` (`xhigh` + `ultrathink`) · `Max` (`max`) | `claude -p --model <별칭> --effort <강도> --no-session-persistence --tools "" --output-format text` (API 모드 시 `output_config.effort` + `/v1/models` 실시간 조회) |
 
 ---
 

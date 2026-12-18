@@ -233,8 +233,8 @@ pub fn render_index_html() -> &'static str {
             <div class="field">
               <label for="brain-family">대분류 · 두뇌 계열</label>
               <select id="brain-family">
-                <option value="gemini">Gemini (Gemini CLI · API)</option>
-                <option value="claude" selected>Claude (Claude CLI · API)</option>
+                <option value="gemini" selected>Gemini (AGY · Gemini CLI · API)</option>
+                <option value="claude">Claude (Claude CLI · API)</option>
               </select>
             </div>
             <div class="field">
@@ -255,49 +255,115 @@ pub fn render_index_html() -> &'static str {
           <div class="brain-actions">
             <button type="button" id="run-cloud-ontology" class="btn-primary">선택한 두뇌로 바로 검토</button>
             <button type="button" id="run-local-cli-job">내 PC 워커로 보내기</button>
+            <button type="button" id="refresh-brain-models" class="btn-quiet">API 모델 새로고침</button>
           </div>
         </div>
 
         <div id="ox-proposals-box"></div>
       </section>
 
-      <!-- 4. 두뇌 · 원격 MCP 연결 -->
+      <!-- 4. 두뇌 API 키 · 통합 MCP 엔진 · 인증 팀원 관리 -->
       <section id="pane-mcp" class="card" hidden>
         <div class="card-head">
           <div>
-            <h2>원격 MCP 연결 · 내 PC 워커</h2>
-            <p>폰이나 외부 CLI에서 브라우저 쿠키·캡차 없이 전용 열쇠 하나로 <code>/mcp</code> 주소에 바로 연결합니다</p>
+            <h2>두뇌 · MCP 연결 관리</h2>
+            <p>버전 업데이트 없이 서버 두뇌 API 키를 교체·차단하고, 기획서 통합 엔진과 인증된 팀원 계정을 관리합니다</p>
           </div>
-          <button type="button" id="issue-mcp-token" class="btn-primary">전용 MCP 열쇠 발급</button>
+          <span class="status-pill"><span class="dot" aria-hidden="true"></span><span id="mcp-endpoint-text">/mcp 연결됨</span></span>
         </div>
 
-        <div id="mcp-token-panel" class="mcp-token-panel" hidden>
-          <div class="field">
-            <label>발급된 본인 전용 연결 열쇠 (외부 공유 금지)</label>
-            <pre id="mcp-token-out" class="mono code-block"></pre>
+        <!-- A. 기획 패키지 통합 MCP 엔진 (11종 개별 실행 대신 패키지 단위로 일괄 적용) -->
+        <div class="mcp-block">
+          <div class="mcp-block-head">
+            <h3>기획서 통합 MCP 엔진</h3>
+            <p class="hint">문서 읽기, 양식 조회, 수치 충돌 검사, OX 수정안 등록 등 11종 내부 도구를 기획 패키지 단위로 묶어 한 번에 구동합니다.</p>
           </div>
-          <div class="field">
-            <label>원격 MCP 등록 및 내 PC 로컬 CLI 워커 실행 명령</label>
-            <pre id="mcp-cli-cmd" class="mono code-block"></pre>
+          <div id="mcp-engine-list" class="engine-list"></div>
+        </div>
+
+        <!-- B. 서버 두뇌 API 키 관리 (유출 시 즉시 연결 해제 · 삭제 · 재발급 교체) -->
+        <div class="mcp-block">
+          <div class="mcp-block-head">
+            <h3>서버 두뇌 API 키 관리</h3>
+            <p class="hint">입력한 키는 서버 내부에 암호화되어 저장되며 브라우저로 다시 내려오지 않습니다. 연결 해제나 삭제를 누르면 서버 환경변수 키까지 즉시 차단됩니다.</p>
+          </div>
+          <div class="key-vault-grid">
+            <div class="key-card">
+              <div class="key-card-top">
+                <div>
+                  <strong>Gemini 두뇌 API 키</strong>
+                  <span class="key-models-sub">Gemini 4 Carbon · Neon · Argon · Hydrogen</span>
+                </div>
+                <span id="gem-key-badge" class="tag pending">확인 중</span>
+              </div>
+              <p id="gem-key-meta" class="hint mono key-meta-line">등록 상태를 불러오는 중입니다</p>
+              <input id="gem-key-input" type="password" autocomplete="off" spellcheck="false" aria-label="새 Gemini API 키 입력" placeholder="새 Gemini API 키 입력 또는 재발급 키 교체">
+              <div class="key-actions">
+                <button type="button" id="gem-key-save" class="btn-primary">저장 및 적용</button>
+                <button type="button" id="gem-key-toggle">연결 해제</button>
+                <button type="button" id="gem-key-delete" class="btn-danger">키 삭제</button>
+              </div>
+            </div>
+
+            <div class="key-card">
+              <div class="key-card-top">
+                <div>
+                  <strong>Claude 두뇌 API 키</strong>
+                  <span class="key-models-sub">Claude Fable 5.2 · Opus 5.5 · Sonnet 5.5 · Haiku 5.5</span>
+                </div>
+                <span id="cld-key-badge" class="tag pending">확인 중</span>
+              </div>
+              <p id="cld-key-meta" class="hint mono key-meta-line">등록 상태를 불러오는 중입니다</p>
+              <input id="cld-key-input" type="password" autocomplete="off" spellcheck="false" aria-label="새 Claude API 키 입력" placeholder="새 Claude API 키 입력 또는 재발급 키 교체">
+              <div class="key-actions">
+                <button type="button" id="cld-key-save" class="btn-primary">저장 및 적용</button>
+                <button type="button" id="cld-key-toggle">연결 해제</button>
+                <button type="button" id="cld-key-delete" class="btn-danger">키 삭제</button>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="mcp-test-section">
-          <h3>내장 MCP 도구 11종 바로 실행</h3>
-          <div class="mcp-test-bar">
-            <select id="mcp-tool-select" aria-label="실행할 MCP 도구 선택">
-              <option value="spec_list_packages">spec_list_packages (설치된 기획 패키지 목록 및 포맷)</option>
-              <option value="ontology_get_mindset">ontology_get_mindset (패키지별 검토 기준표 패킷)</option>
-              <option value="spec_list_docs">spec_list_docs (내 기획 문서 및 토큰 현황)</option>
-              <option value="spec_scan_mismatches">spec_scan_mismatches (문서 간 수치·명명 충돌 검사)</option>
-              <option value="spec_poll_updates">spec_poll_updates (최근 변경 및 반려 메모 조회)</option>
-              <option value="spec_read_concept">spec_read_concept (선택 문서 구역별 읽기)</option>
-              <option value="spec_export_git_ready">spec_export_git_ready (OX 승인 반영본 내보내기)</option>
-              <option value="spec_list_templates">spec_list_templates (패키지별 양식 및 에셋 예시)</option>
-            </select>
-            <button type="button" id="test-mcp-tool-btn">MCP JSON-RPC 실행</button>
+        <!-- C. 외부 CLI · 모바일 커넥터 연결 열쇠 및 일괄 차단 -->
+        <div class="mcp-block">
+          <div class="mcp-block-head">
+            <h3>외부 CLI · 내 PC 워커 연결 열쇠</h3>
+            <p class="hint">폰이나 외부 PC의 CLI에서 브라우저 쿠키·캡차 없이 전용 열쇠 하나로 <code>/mcp</code> 주소에 접속합니다. 열쇠가 노출되면 일괄 차단으로 기존 열쇠를 즉시 무효화합니다.</p>
           </div>
-          <pre id="mcp-console-out" class="mono console-out">도구를 고르고 실행을 누르면 /mcp JSON-RPC 2.0 응답이 여기에 표시됩니다.</pre>
+          <div class="row-actions">
+            <button type="button" id="issue-mcp-token" class="btn-primary">전용 MCP 열쇠 발급</button>
+            <button type="button" id="revoke-mcp-tokens" class="btn-danger">기존 발급 열쇠 일괄 차단</button>
+            <span id="mcp-gen-label" class="mono hint mcp-gen-inline">활성 열쇠 세대 #0</span>
+          </div>
+
+          <div id="mcp-token-panel" class="mcp-token-panel" hidden>
+            <div class="field">
+              <div class="token-label-row">
+                <label>발급된 전용 연결 열쇠 (외부 공유 금지)</label>
+                <button type="button" id="hide-mcp-token-panel" class="btn-quiet">열쇠 화면 닫기</button>
+              </div>
+              <pre id="mcp-token-out" class="mono code-block"></pre>
+            </div>
+            <div class="field">
+              <label>원격 MCP 등록 및 내 PC 로컬 CLI 워커 실행 명령</label>
+              <pre id="mcp-cli-cmd" class="mono code-block"></pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- D. 폐쇄형 저장소 인증 팀원 관리 (나와 인증된 팀원만 접근) -->
+        <div class="mcp-block">
+          <div class="mcp-block-head">
+            <h3>인증된 팀원 계정 관리</h3>
+            <p class="hint">외부 공개 가입은 잠겨 있으며, 오너가 등록한 팀원만 같은 기획서 저장소와 두뇌·MCP 엔진을 함께 사용합니다.</p>
+          </div>
+          <ul id="team-member-list" class="team-list"></ul>
+          <form id="add-team-form" class="team-add-form">
+            <input id="team-email" type="email" inputmode="email" autocomplete="off" aria-label="추가할 팀원 이메일" placeholder="추가할 팀원 이메일" required>
+            <input id="team-password" type="password" autocomplete="new-password" minlength="8" aria-label="팀원 초기 비밀번호" placeholder="초기 비밀번호 (8자 이상)" required>
+            <button type="submit" class="btn-primary">인증 팀원 추가</button>
+          </form>
+          <p id="team-member-only-note" class="hint" hidden>팀원 추가 및 접근 해제는 오너 계정에서만 변경할 수 있습니다.</p>
         </div>
       </section>
     </div>

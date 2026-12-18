@@ -17,6 +17,8 @@ pub struct AgentTunnelClaims {
     pub sb_refresh: Option<String>,
     pub exp: i64,
     pub label: String,
+    #[serde(default)]
+    pub gen: u32,
 }
 
 pub fn check_supabase_key_safety(publishable_key: &str) -> Result<(), String> {
@@ -117,4 +119,87 @@ pub fn open_tunnel_token(token: &str, secret: &[u8], now_unix: i64) -> Result<Ag
         return Err("터널 열쇠 유효기간이 만료되었습니다. 웹 화면에서 새로 발급해 주세요.".into());
     }
     Ok(claims)
+}
+
+fn derive_domain_subkey(master: &[u8], domain_tag: &[u8]) -> Result<[u8; 32], String> {
+    let mut mac = HmacSha256::new_from_slice(master).map_err(|e| e.to_string())?;
+    mac.update(domain_tag);
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// 서버에 등록되는 AI 두뇌 API 키를 디스크에 평문으로 남기지 않도록
+/// 서버 마스터 서명 키에서 파생된 암호화·무결성 서브키와 16바이트 난수로 봉인합니다.
+pub fn seal_vault_secret(plaintext: &str, master_secret: &[u8]) -> Result<String, String> {
+    let enc_key = derive_domain_subkey(master_secret, b"forginator-brain-vault-enc-v1")?;
+    let mac_key = derive_domain_subkey(master_secret, b"forginator-brain-vault-mac-v1")?;
+
+    let mut nonce = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let cipher = xor_stream(plaintext.as_bytes(), &enc_key, &nonce);
+
+    let mut payload = Vec::with_capacity(16 + cipher.len());
+    payload.extend_from_slice(&nonce);
+    payload.extend_from_slice(&cipher);
+
+    let mut mac = HmacSha256::new_from_slice(&mac_key).map_err(|e| e.to_string())?;
+    mac.update(&payload);
+    let sig = mac.finalize().into_bytes();
+
+    Ok(format!(
+        "bvk_{}.{}",
+        URL_SAFE_NO_PAD.encode(&payload),
+        URL_SAFE_NO_PAD.encode(sig)
+    ))
+}
+
+pub fn open_vault_secret(sealed: &str, master_secret: &[u8]) -> Result<String, String> {
+    let raw = sealed
+        .trim()
+        .strip_prefix("bvk_")
+        .ok_or_else(|| "암호화 키 봉인 형식이 올바르지 않습니다.".to_string())?;
+    let (p_b64, s_b64) = raw
+        .split_once('.')
+        .ok_or_else(|| "암호화 키 서명 구분자가 없습니다.".to_string())?;
+    let payload = URL_SAFE_NO_PAD
+        .decode(p_b64)
+        .map_err(|_| "암호화 키 본문 디코딩 실패".to_string())?;
+    let sig = URL_SAFE_NO_PAD
+        .decode(s_b64)
+        .map_err(|_| "암호화 키 서명 디코딩 실패".to_string())?;
+    if payload.len() <= 16 {
+        return Err("암호화 키 길이가 올바르지 않습니다.".into());
+    }
+
+    let enc_key = derive_domain_subkey(master_secret, b"forginator-brain-vault-enc-v1")?;
+    let mac_key = derive_domain_subkey(master_secret, b"forginator-brain-vault-mac-v1")?;
+
+    let mut mac = HmacSha256::new_from_slice(&mac_key).map_err(|e| e.to_string())?;
+    mac.update(&payload);
+    mac.verify_slice(&sig)
+        .map_err(|_| "암호화 저장소 서명이 일치하지 않습니다.".to_string())?;
+
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&payload[..16]);
+    let plain = xor_stream(&payload[16..], &enc_key, &nonce);
+    String::from_utf8(plain).map_err(|_| "암호화 키 UTF-8 복원 실패".to_string())
+}
+
+/// 브라우저에는 절대 원본 API 키를 내려보내지 않고 앞 4글자와 뒤 4글자만 마스킹해 표시합니다.
+pub fn mask_key_hint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() >= 12 {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{}••••{}", head, tail)
+    } else if chars.len() >= 6 {
+        let head: String = chars[..2].iter().collect();
+        let tail: String = chars[chars.len() - 2..].iter().collect();
+        format!("{}••••{}", head, tail)
+    } else {
+        "••••••••".into()
+    }
 }
