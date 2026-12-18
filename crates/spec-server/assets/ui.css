@@ -475,6 +475,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .pkg-drawer summary {
   cursor: pointer;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
   font-size: 13px;
   font-weight: 500;
   color: var(--text-sec);
@@ -899,9 +902,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     min-height: 44px;
   }
   .item-check {
-    width: 24px;
-    height: 24px;
-    min-height: 24px;
+    width: 28px;
+    height: 28px;
+    min-height: 28px;
   }
 
   .topbar {

@@ -5,7 +5,7 @@ Forginator는 AWS, 개인 클라우드(VPS), 사내 서버, 로컬 PC 어디에 
 ## 1. `.gitignore`와 서버 비밀키 격리 구조
 
 1. **GitHub 저장소(`.gitignore`):** 코드와 화면 양식만 올라갑니다. `.env` 파일, API 키, 런타임 데이터(`data/`)는 Git 추적에서 제외됩니다.
-2. **운영 서버(`/etc/forginator/brain.env`):** 서버가 Gemini·Claude 두뇌를 돌리려면 서버 안에는 키 또는 CLI 로그인이 등록되어 있어야 합니다. 이때 프로젝트 폴더 안에 `.env`를 두지 않고, 아예 앱 폴더 바깥인 `/etc/forginator/brain.env`에 권한 `600`(소유자만 읽기)으로 격리해 둡니다.
+2. **운영 서버(`/etc/forginator/brain.env`):** 서버가 Gemini·Claude 두뇌를 돌리려면 서버 안에는 키 또는 CLI 로그인이 등록되어 있어야 합니다. 이때 프로젝트 폴더 안에 `.env`를 두지 않고, 아예 앱 폴더 바깥인 `/etc/forginator/brain.env`에 `root:forgi` 소유 및 권한 `640`(루트와 서비스 실행 계정만 읽기, 외부 타 계정 접근 불가)으로 격리해 둡니다.
 3. **웹 경로 다운로드 원천 차단:**
    - 서버는 폴더 정적 서빙(`ServeDir`)을 쓰지 않고 컴파일된 단일 바이너리로만 응답합니다.
    - `/.env`, `/.git`, `/data`, `/vault`, `/etc`, `*.exe`, `*.toml`, `*.json`, `..` 등 파일 탐색 요청은 인증 전 미들웨어에서 즉시 `403 Forbidden`으로 차단됩니다.

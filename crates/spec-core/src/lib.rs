@@ -23,6 +23,6 @@ pub use parser::{
     ParsedItem, ParsedPrd, SkippedLine, TokenBand,
 };
 pub use templates::{
-    all_templates, compose_asset_prompt, find_template, orthogonal_tile_presets,
-    victorian_factorio_presets, AssetPreset, AssetPromptParams, SpecTemplate, TemplateField,
+    all_templates, compose_asset_prompt, find_template, orthogonal_tile_presets, AssetPreset,
+    AssetPromptParams, SpecTemplate, TemplateField,
 };

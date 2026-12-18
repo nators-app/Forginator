@@ -405,6 +405,10 @@ async fn call_claude_cli(
             profile.cli_model_arg,
             "--effort",
             profile.cli_effort_arg,
+            "--max-turns",
+            "1",
+            "--tools",
+            "",
             "--output-format",
             "text",
         ])

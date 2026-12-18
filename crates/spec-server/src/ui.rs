@@ -146,7 +146,7 @@ pub fn render_index_html() -> &'static str {
 
         <div class="gauge-box">
           <div class="gauge-top">
-            <span>문서 분량 (<span id="gauge-band">초안 단계 · 4,000토큰 미만</span>)</span>
+            <span>문서 분량 · <span id="gauge-band">초안 단계 (4,000토큰 미만)</span></span>
             <span class="mono"><strong id="gauge-tokens">0 토큰</strong> · <span id="gauge-counts">검토 0 · 미결 0</span></span>
           </div>
           <div class="gauge-track"><div id="gauge-fill" class="gauge-fill" data-band="under"></div></div>
@@ -171,7 +171,7 @@ pub fn render_index_html() -> &'static str {
           </div>
 
           <div class="field editor-col">
-            <label for="draft-md">기획서 마크다운 원문 (`# 제목`, `## 구역`, `- [ ] 코드 [P0] 내용` 자동 분류)</label>
+            <label for="draft-md">기획서 마크다운 원문 (<code># 제목</code>, <code>## 구역</code>, <code>- [ ] 코드 [P0] 내용</code> 자동 분류)</label>
             <textarea id="draft-md" class="mono editor-textarea" rows="22"></textarea>
           </div>
         </div>
@@ -266,7 +266,7 @@ pub fn render_index_html() -> &'static str {
         <div class="card-head">
           <div>
             <h2>원격 MCP 연결 · 내 PC 워커</h2>
-            <p>폰이나 외부 CLI에서 브라우저 쿠키·캡차 없이 전용 열쇠 하나로 `/mcp` 주소에 바로 연결합니다</p>
+            <p>폰이나 외부 CLI에서 브라우저 쿠키·캡차 없이 전용 열쇠 하나로 <code>/mcp</code> 주소에 바로 연결합니다</p>
           </div>
           <button type="button" id="issue-mcp-token" class="btn-primary">전용 MCP 열쇠 발급</button>
         </div>
@@ -297,7 +297,7 @@ pub fn render_index_html() -> &'static str {
             </select>
             <button type="button" id="test-mcp-tool-btn">MCP JSON-RPC 실행</button>
           </div>
-          <pre id="mcp-console-out" class="mono console-out">도구를 고르고 실행을 누르면 `/mcp` JSON-RPC 2.0 응답이 여기에 표시됩니다.</pre>
+          <pre id="mcp-console-out" class="mono console-out">도구를 고르고 실행을 누르면 /mcp JSON-RPC 2.0 응답이 여기에 표시됩니다.</pre>
         </div>
       </section>
     </div>

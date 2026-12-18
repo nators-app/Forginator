@@ -72,10 +72,6 @@ pub fn compose_asset_prompt(p: &AssetPromptParams) -> String {
     )
 }
 
-pub fn victorian_factorio_presets() -> Vec<AssetPreset> {
-    orthogonal_tile_presets()
-}
-
 pub fn orthogonal_tile_presets() -> Vec<AssetPreset> {
     vec![
         AssetPreset {
@@ -131,7 +127,7 @@ pub fn orthogonal_tile_presets() -> Vec<AssetPreset> {
             number: 7,
             category: "2~3시대 전력 · 방화벽 · 공기정화 돔 5종".into(),
             title_ko: "증기 보일러 발전소·송전탑(8셀 파동)·T1 방화벽 게이트·T2 재난 감시탑·T3 공기정화 돔".into(),
-            tile_rule: "2주차 전력(반경 8셀) 및 매연 정화 시스템 직결 에셋 5종".into(),
+            tile_rule: "2주차 전력(반경 8셀) 및 매연 정화 시스템 연동 에셋 5종".into(),
             prompt_en: "Top-down high-angle orthogonal-oblique 2D/2.5D game art asset sheet in the exact visual style of classic 2D factory-automation simulation meets 19th-century Victorian Industrial Revolution. Gritty yet crisp hand-painted steampunk industrial aesthetic: weathered Slate Blue corrugated metal roofs, Brick Red masonry, Dark Cast Iron machinery, Antique Brass gears and copper piping, glowing amber furnace embers. Consistent top-down camera angle matching a square factory tile grid, subtle drop shadows, clean neutral stone-gray/parchment grid background for easy separation, no text labels, no watermarks. Five isolated top-down industrial power & safety buildings arranged neatly on a subtle grid: 1) Twin-furnace Steam Boiler Power Plant with glowing orange fireboxes and thick copper steam manifold; 2) Wrought-iron Power Transmission Pylon radiating concentric translucent cyan-teal circular ripple rings; 3) Tier-1 Riveted Brick & Steel Firewall Barrier Gate; 4) Tier-2 Disaster Command Watchtower with brass siren & water tank; 5) Tier-3 Octagonal Glass-and-Copper Dome Air Purifier.".into(),
         },
         AssetPreset {
