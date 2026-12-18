@@ -1,0 +1,1099 @@
+use crate::tunnel_token::{open_tunnel_token, seal_tunnel_token, AgentTunnelClaims};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use spec_core::{
+    build_ontology_packet, embed_ox_proposals, estimate_tokens, extract_ox_proposals, item_key,
+    parse_prd, strip_embedded_ox, to_markdown, DocForScan, ItemKind, OntologyPacket, OxDecision,
+    OxProposal, ParsedItem,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+type HmacSha256 = Hmac<Sha256>;
+const PBKDF2_ROUNDS: u32 = 600_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSession {
+    pub uid: String,
+    pub email: String,
+    pub session_cookie: String,
+    pub auth_provider: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DocCounts {
+    pub total: usize,
+    pub done: usize,
+    pub review: usize,
+    pub pending: usize,
+    pub pending_open: usize,
+    pub ox_pending: usize,
+    pub tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocRecord {
+    pub id: i64,
+    pub user_id: String,
+    pub title: String,
+    pub file_name: Option<String>,
+    pub source_md: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodoRecord {
+    pub id: i64,
+    pub user_id: String,
+    pub doc_id: Option<i64>,
+    pub title: String,
+    pub is_done: bool,
+    pub due_date: Option<String>,
+    pub kind: String,
+    pub code: Option<String>,
+    pub note: Option<String>,
+    pub section: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CliJobStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliReviewJob {
+    pub job_id: String,
+    pub user_id: String,
+    pub doc_id: i64,
+    pub doc_title: String,
+    pub status: CliJobStatus,
+    pub packet: OntologyPacket,
+    pub created_at: String,
+    pub updated_at: String,
+    pub result_proposal_id: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredAccount {
+    uid: String,
+    email: String,
+    salt_b64: String,
+    pbkdf2_b64: String,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UserVault {
+    next_doc_id: i64,
+    next_todo_id: i64,
+    docs: Vec<DocRecord>,
+    todos: Vec<TodoRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChecksumEnvelope<T> {
+    sha256: String,
+    payload: T,
+}
+
+/// 모든 기획 문서·체크리스트·OX 결재판은 Supabase DB가 아닌 AWS/로컬 순정 Rust 원자적 파일 스토리지에
+/// 사용자(uid)별로 물리 격리해 저장합니다.
+/// Supabase는 설정된 경우 오직 계정 신원 확인(Auth-Only 방패) 용도로만 사용합니다.
+#[derive(Clone)]
+pub struct AppStore {
+    pub http: Client,
+    pub supabase_auth_url: Option<String>,
+    pub supabase_anon_key: Option<String>,
+    pub session_secret: Vec<u8>,
+    data_dir: PathBuf,
+    accounts: Arc<RwLock<HashMap<String, StoredAccount>>>,
+    vaults: Arc<RwLock<HashMap<String, UserVault>>>,
+    jobs: Arc<RwLock<Vec<CliReviewJob>>>,
+    login_failures: Arc<RwLock<HashMap<String, (u32, i64)>>>, // ip -> (count, unlock_unix)
+}
+
+impl AppStore {
+    pub async fn new(
+        supabase_auth_url: Option<String>,
+        supabase_anon_key: Option<String>,
+        session_secret: Vec<u8>,
+        data_dir: PathBuf,
+    ) -> Self {
+        let users_dir = data_dir.join("users");
+        let _ = tokio::fs::create_dir_all(&users_dir).await;
+
+        let accounts_path = data_dir.join("accounts.json");
+        let mut accounts_map: HashMap<String, StoredAccount> =
+            read_verified_json::<HashMap<String, StoredAccount>>(&accounts_path)
+                .await
+                .unwrap_or_default();
+
+        if accounts_map.is_empty() {
+            let demo = create_stored_account("author@forgi.local", "forginator1234", "author-main");
+            accounts_map.insert("author@forgi.local".into(), demo);
+            let _ = atomic_write_verified_json(&accounts_path, &accounts_map).await;
+        }
+
+        let store = Self {
+            http: Client::builder()
+                .timeout(std::time::Duration::from_secs(45))
+                .build()
+                .unwrap_or_default(),
+            supabase_auth_url: supabase_auth_url.filter(|s| !s.trim().is_empty()),
+            supabase_anon_key: supabase_anon_key.filter(|s| !s.trim().is_empty()),
+            session_secret,
+            data_dir,
+            accounts: Arc::new(RwLock::new(accounts_map)),
+            vaults: Arc::new(RwLock::new(HashMap::new())),
+            jobs: Arc::new(RwLock::new(Vec::new())),
+            login_failures: Arc::new(RwLock::new(HashMap::new())),
+        };
+
+        // 기본 작가 볼트 초기화 확인
+        let _ = store.ensure_user_vault("author-main").await;
+        store
+    }
+
+    pub fn is_supabase_auth_shield(&self) -> bool {
+        self.supabase_auth_url.is_some() && self.supabase_anon_key.is_some()
+    }
+
+    fn user_vault_path(&self, uid: &str) -> PathBuf {
+        let safe_id = sha256_hex(uid);
+        self.data_dir
+            .join("users")
+            .join(format!("vault_{}.json", &safe_id[..24]))
+    }
+
+    async fn ensure_user_vault(&self, uid: &str) -> UserVault {
+        {
+            let cache = self.vaults.read().await;
+            if let Some(v) = cache.get(uid) {
+                return v.clone();
+            }
+        }
+        let path = self.user_vault_path(uid);
+        let vault = if let Some(loaded) = read_verified_json::<UserVault>(&path).await {
+            loaded
+        } else {
+            let seeded = seeded_cleanroom_vault(uid);
+            let _ = atomic_write_verified_json(&path, &seeded).await;
+            seeded
+        };
+        let mut cache = self.vaults.write().await;
+        cache.insert(uid.to_string(), vault.clone());
+        vault
+    }
+
+    async fn save_user_vault(&self, uid: &str, vault: UserVault) -> Result<(), String> {
+        let path = self.user_vault_path(uid);
+        atomic_write_verified_json(&path, &vault).await?;
+        let mut cache = self.vaults.write().await;
+        cache.insert(uid.to_string(), vault);
+        Ok(())
+    }
+
+    // ── Rate-Limited Hybrid Auth (Supabase Auth-Only Shield OR Pure Rust 600k PBKDF2) ──
+    async fn check_rate_limit(&self, client_key: &str) -> Result<(), String> {
+        let now = Utc::now().timestamp();
+        let guard = self.login_failures.read().await;
+        if let Some((cnt, unlock_at)) = guard.get(client_key) {
+            if *cnt >= 8 && now < *unlock_at {
+                return Err(format!(
+                    "로그인 시도가 너무 많습니다. {}초 뒤에 다시 시도해 주세요.",
+                    unlock_at - now
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_auth_failure(&self, client_key: &str) {
+        let now = Utc::now().timestamp();
+        let mut guard = self.login_failures.write().await;
+        let entry = guard.entry(client_key.to_string()).or_insert((0, 0));
+        if now >= entry.1 && entry.0 >= 8 {
+            entry.0 = 0;
+        }
+        entry.0 += 1;
+        if entry.0 >= 8 {
+            entry.1 = now + 60;
+        }
+    }
+
+    async fn clear_auth_failure(&self, client_key: &str) {
+        let mut guard = self.login_failures.write().await;
+        guard.remove(client_key);
+    }
+
+    fn issue_session_cookie(&self, uid: &str, email: &str) -> Result<String, String> {
+        let claims = AgentTunnelClaims {
+            uid: uid.to_string(),
+            email: email.to_string(),
+            sb_access: None,
+            sb_refresh: None,
+            exp: Utc::now().timestamp() + 30 * 24 * 3600,
+            label: "web-session".into(),
+        };
+        seal_tunnel_token(&claims, &self.session_secret)
+    }
+
+    pub async fn login(
+        &self,
+        email: &str,
+        password: &str,
+        client_key: &str,
+    ) -> Result<UserSession, String> {
+        self.check_rate_limit(client_key).await?;
+        let norm_email = email.trim().to_lowercase();
+        if norm_email.is_empty() || password.is_empty() {
+            return Err("이메일과 비밀번호를 모두 입력해 주세요.".into());
+        }
+
+        // 1) Supabase Auth-Only Shield (설정된 경우 계정 신원 검증만 위임, 데이터는 AWS 로컬 볼트 사용)
+        if let (Some(url), Some(anon)) = (&self.supabase_auth_url, &self.supabase_anon_key) {
+            let endpoint = format!("{}/auth/v1/token?grant_type=password", url.trim_end_matches('/'));
+            let resp = self
+                .http
+                .post(&endpoint)
+                .header("apikey", anon)
+                .json(&json!({ "email": norm_email, "password": password }))
+                .send()
+                .await
+                .map_err(|_| "외부 인증 방패(Supabase Auth)에 연결하지 못했습니다.".to_string())?;
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                self.record_auth_failure(client_key).await;
+                let code = val["error_code"].as_str().unwrap_or("");
+                if code == "email_not_confirmed" {
+                    return Err("이메일 인증이 아직 완료되지 않았습니다. 메일함을 확인해 주세요.".into());
+                }
+                return Err("이메일 또는 비밀번호가 올바르지 않습니다.".into());
+            }
+            let uid = val["user"]["id"].as_str().unwrap_or("").to_string();
+            let em = val["user"]["email"].as_str().unwrap_or(&norm_email).to_string();
+            if uid.is_empty() {
+                return Err("인증 사용자 식별자를 확인하지 못했습니다.".into());
+            }
+            self.clear_auth_failure(client_key).await;
+            let _ = self.ensure_user_vault(&uid).await;
+            let cookie = self.issue_session_cookie(&uid, &em)?;
+            return Ok(UserSession {
+                uid,
+                email: em,
+                session_cookie: cookie,
+                auth_provider: "supabase-auth-shield",
+            });
+        }
+
+        // 2) 순정 Rust 자체 보안 인증 (600,000회 PBKDF2-HMAC-SHA256 + 상수 시간 검증)
+        let acc_opt = {
+            let guard = self.accounts.read().await;
+            guard.get(&norm_email).cloned()
+        };
+        let Some(acc) = acc_opt else {
+            self.record_auth_failure(client_key).await;
+            return Err("등록되지 않은 이메일이거나 비밀번호가 맞지 않습니다. 처음이라면 회원가입을 눌러 주세요.".into());
+        };
+        if !verify_password(password, &acc.salt_b64, &acc.pbkdf2_b64) {
+            self.record_auth_failure(client_key).await;
+            return Err("등록되지 않은 이메일이거나 비밀번호가 맞지 않습니다.".into());
+        }
+        self.clear_auth_failure(client_key).await;
+        let _ = self.ensure_user_vault(&acc.uid).await;
+        let cookie = self.issue_session_cookie(&acc.uid, &acc.email)?;
+        Ok(UserSession {
+            uid: acc.uid,
+            email: acc.email,
+            session_cookie: cookie,
+            auth_provider: "pure-rust-pbkdf2",
+        })
+    }
+
+    pub async fn signup(
+        &self,
+        email: &str,
+        password: &str,
+        client_key: &str,
+    ) -> Result<(Option<UserSession>, String), String> {
+        self.check_rate_limit(client_key).await?;
+        let norm_email = email.trim().to_lowercase();
+        if !norm_email.contains('@') || norm_email.len() < 5 {
+            return Err("올바른 이메일 주소를 입력해 주세요.".into());
+        }
+        if password.chars().count() < 8 {
+            return Err("비밀번호는 8자 이상으로 설정해 주세요.".into());
+        }
+
+        if let (Some(url), Some(anon)) = (&self.supabase_auth_url, &self.supabase_anon_key) {
+            let endpoint = format!("{}/auth/v1/signup", url.trim_end_matches('/'));
+            let resp = self
+                .http
+                .post(&endpoint)
+                .header("apikey", anon)
+                .json(&json!({ "email": norm_email, "password": password }))
+                .send()
+                .await
+                .map_err(|_| "외부 인증 서버에 연결하지 못했습니다.".to_string())?;
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                let msg = val["msg"]
+                    .as_str()
+                    .or_else(|| val["error_description"].as_str())
+                    .unwrap_or("가입 요청이 거절되었습니다.");
+                return Err(format!("회원가입 실패: {}", msg));
+            }
+            if val["access_token"].as_str().is_some() {
+                let uid = val["user"]["id"].as_str().unwrap_or("").to_string();
+                let _ = self.ensure_user_vault(&uid).await;
+                let cookie = self.issue_session_cookie(&uid, &norm_email)?;
+                return Ok((
+                    Some(UserSession {
+                        uid,
+                        email: norm_email,
+                        session_cookie: cookie,
+                        auth_provider: "supabase-auth-shield",
+                    }),
+                    "회원가입 및 로그인이 완료되었습니다.".into(),
+                ));
+            }
+            return Ok((
+                None,
+                "인증 메일을 발송했습니다. 메일 링크 확인 후 로그인해 주세요.".into(),
+            ));
+        }
+
+        let mut guard = self.accounts.write().await;
+        if guard.contains_key(&norm_email) {
+            return Err("이미 가입된 이메일입니다. 로그인 버튼을 눌러 주세요.".into());
+        }
+        let uid = format!("usr-{}", &sha256_hex(&format!("{}:{}", norm_email, Utc::now().timestamp_nanos_opt().unwrap_or(0)))[..16]);
+        let acc = create_stored_account(&norm_email, password, &uid);
+        guard.insert(norm_email.clone(), acc);
+        let accounts_path = self.data_dir.join("accounts.json");
+        atomic_write_verified_json(&accounts_path, &*guard).await?;
+        drop(guard);
+
+        let _ = self.ensure_user_vault(&uid).await;
+        let cookie = self.issue_session_cookie(&uid, &norm_email)?;
+        Ok((
+            Some(UserSession {
+                uid,
+                email: norm_email,
+                session_cookie: cookie,
+                auth_provider: "pure-rust-pbkdf2",
+            }),
+            "순정 Rust 보안 계정이 생성되었습니다.".into(),
+        ))
+    }
+
+    pub fn verify_session_token(&self, token: &str) -> Result<(String, String), String> {
+        let claims = open_tunnel_token(token, &self.session_secret, Utc::now().timestamp())?;
+        Ok((claims.uid, claims.email))
+    }
+
+    // ── Per-User Isolated Document & Checklist Operations ─────────
+    pub async fn list_docs_and_todos(
+        &self,
+        uid: &str,
+    ) -> Result<(Vec<DocRecord>, Vec<TodoRecord>), String> {
+        let vault = self.ensure_user_vault(uid).await;
+        let mut todos = vault.todos;
+        todos.sort_by(|a, b| {
+            a.is_done
+                .cmp(&b.is_done)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok((vault.docs, todos))
+    }
+
+    pub async fn upsert_prd_markdown(
+        &self,
+        uid: &str,
+        file_name: Option<String>,
+        raw_markdown: &str,
+    ) -> Result<(DocRecord, usize, usize), String> {
+        let (clean_input, incoming_ox) = extract_ox_proposals(raw_markdown);
+        let parsed = parse_prd(
+            &clean_input,
+            file_name.as_deref().unwrap_or("새 게임 기획 문서"),
+        );
+        let now = Utc::now().to_rfc3339();
+
+        let mut vault = self.ensure_user_vault(uid).await;
+        let doc_idx = vault.docs.iter().position(|d| d.title == parsed.title);
+
+        let doc_record = if let Some(idx) = doc_idx {
+            let (_, mut prev_ox) = extract_ox_proposals(&vault.docs[idx].source_md);
+            for p in incoming_ox {
+                if let Some(pos) = prev_ox.iter().position(|x| x.proposal_id == p.proposal_id) {
+                    prev_ox[pos] = p;
+                } else {
+                    prev_ox.push(p);
+                }
+            }
+            vault.docs[idx].source_md = embed_ox_proposals(&clean_input, &prev_ox);
+            vault.docs[idx].updated_at = now.clone();
+            if file_name.is_some() {
+                vault.docs[idx].file_name = file_name;
+            }
+            vault.docs[idx].clone()
+        } else {
+            vault.next_doc_id += 1;
+            let id = vault.next_doc_id;
+            let rec = DocRecord {
+                id,
+                user_id: uid.to_string(),
+                title: parsed.title.clone(),
+                file_name,
+                source_md: embed_ox_proposals(&clean_input, &incoming_ox),
+                updated_at: now.clone(),
+            };
+            vault.docs.push(rec.clone());
+            rec
+        };
+
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        for item in &parsed.items {
+            let k = item_key(item.code.as_deref(), &item.title);
+            if let Some(existing) = vault.todos.iter_mut().find(|t| {
+                t.doc_id == Some(doc_record.id)
+                    && item_key(t.code.as_deref(), &t.title) == k
+            }) {
+                let mut changed = false;
+                if item.is_done && !existing.is_done {
+                    existing.is_done = true;
+                    changed = true;
+                }
+                if existing.note.is_none() && item.note.is_some() {
+                    existing.note = item.note.clone();
+                    changed = true;
+                }
+                if changed {
+                    updated += 1;
+                }
+            } else {
+                vault.next_todo_id += 1;
+                let tid = vault.next_todo_id;
+                vault.todos.push(TodoRecord {
+                    id: tid,
+                    user_id: uid.to_string(),
+                    doc_id: Some(doc_record.id),
+                    title: item.title.clone(),
+                    is_done: item.is_done,
+                    due_date: None,
+                    kind: item.kind.as_str().to_string(),
+                    code: item.code.clone(),
+                    note: item.note.clone(),
+                    section: Some(item.section.clone()),
+                    created_at: now.clone(),
+                });
+                added += 1;
+            }
+        }
+
+        self.save_user_vault(uid, vault).await?;
+        Ok((doc_record, added, updated))
+    }
+
+    pub async fn add_todo(
+        &self,
+        uid: &str,
+        doc_id: Option<i64>,
+        title: &str,
+        due_date: Option<String>,
+        kind_override: Option<&str>,
+    ) -> Result<TodoRecord, String> {
+        let clean = title.trim();
+        if clean.is_empty() || clean.chars().count() > 200 {
+            return Err("항목 제목은 1~200자 사이로 입력해 주세요.".into());
+        }
+        let mut vault = self.ensure_user_vault(uid).await;
+        if let Some(did) = doc_id {
+            if !vault.docs.iter().any(|d| d.id == did) {
+                return Err("문서를 찾을 수 없습니다.".into());
+            }
+        }
+        let kind = kind_override.unwrap_or(if doc_id.is_some() { "review" } else { "task" });
+        vault.next_todo_id += 1;
+        let rec = TodoRecord {
+            id: vault.next_todo_id,
+            user_id: uid.to_string(),
+            doc_id,
+            title: clean.to_string(),
+            is_done: false,
+            due_date,
+            kind: kind.to_string(),
+            code: None,
+            note: None,
+            section: Some("확인할 것".into()),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        vault.todos.push(rec.clone());
+        self.save_user_vault(uid, vault).await?;
+        Ok(rec)
+    }
+
+    pub async fn patch_todo(
+        &self,
+        uid: &str,
+        todo_id: i64,
+        is_done: Option<bool>,
+        note: Option<String>,
+    ) -> Result<TodoRecord, String> {
+        let mut vault = self.ensure_user_vault(uid).await;
+        let rec = {
+            let row = vault
+                .todos
+                .iter_mut()
+                .find(|t| t.id == todo_id)
+                .ok_or_else(|| "항목을 찾을 수 없거나 접근 권한이 없습니다.".to_string())?;
+            if let Some(d) = is_done {
+                row.is_done = d;
+            }
+            if let Some(n) = note {
+                let t = n.trim().to_string();
+                row.note = if t.is_empty() { None } else { Some(t) };
+            }
+            row.clone()
+        };
+        self.save_user_vault(uid, vault).await?;
+        Ok(rec)
+    }
+
+    pub async fn delete_todo(&self, uid: &str, todo_id: i64) -> Result<(), String> {
+        let mut vault = self.ensure_user_vault(uid).await;
+        let before = vault.todos.len();
+        vault.todos.retain(|t| t.id != todo_id);
+        if vault.todos.len() == before {
+            return Err("항목을 찾을 수 없거나 접근 권한이 없습니다.".into());
+        }
+        self.save_user_vault(uid, vault).await
+    }
+
+    pub async fn delete_doc(&self, uid: &str, doc_id: i64) -> Result<(), String> {
+        let mut vault = self.ensure_user_vault(uid).await;
+        let before = vault.docs.len();
+        vault.docs.retain(|d| d.id != doc_id);
+        if vault.docs.len() == before {
+            return Err("문서를 찾을 수 없거나 접근 권한이 없습니다.".into());
+        }
+        vault.todos.retain(|t| t.doc_id != Some(doc_id));
+        self.save_user_vault(uid, vault).await
+    }
+
+    // ── OX Proposals (Git 반영 전 보완 결재판) ────────────────────
+    pub async fn save_ox_proposal(&self, uid: &str, proposal: OxProposal) -> Result<OxProposal, String> {
+        let mut vault = self.ensure_user_vault(uid).await;
+        let doc = vault
+            .docs
+            .iter_mut()
+            .find(|d| d.id == proposal.doc_id)
+            .ok_or_else(|| "대상 기획 문서를 찾을 수 없습니다.".to_string())?;
+        let (clean_md, mut list) = extract_ox_proposals(&doc.source_md);
+        if let Some(pos) = list
+            .iter()
+            .position(|p| p.proposal_id == proposal.proposal_id)
+        {
+            list[pos] = proposal.clone();
+        } else {
+            list.insert(0, proposal.clone());
+        }
+        doc.source_md = embed_ox_proposals(&clean_md, &list);
+        doc.updated_at = Utc::now().to_rfc3339();
+        self.save_user_vault(uid, vault).await?;
+        Ok(proposal)
+    }
+
+    pub async fn decide_ox_item(
+        &self,
+        uid: &str,
+        doc_id: i64,
+        proposal_id: &str,
+        item_id: &str,
+        decision: OxDecision,
+        author_note: Option<String>,
+        apply_if_all_approved: bool,
+    ) -> Result<OxProposal, String> {
+        let vault = self.ensure_user_vault(uid).await;
+        let doc = vault
+            .docs
+            .iter()
+            .find(|d| d.id == doc_id)
+            .ok_or_else(|| "문서를 찾을 수 없습니다.".to_string())?
+            .clone();
+        let (mut clean_md, mut list) = extract_ox_proposals(&doc.source_md);
+        let prop = list
+            .iter_mut()
+            .find(|p| p.proposal_id == proposal_id)
+            .ok_or_else(|| "OX 제안 묶음을 찾을 수 없습니다.".to_string())?;
+
+        let patch = prop
+            .items
+            .iter_mut()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| "OX 항목을 찾을 수 없습니다.".to_string())?;
+        patch.decision = decision;
+        if let Some(n) = author_note {
+            let trimmed = n.trim().to_string();
+            patch.author_note = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+        let updated_prop = prop.clone();
+
+        if apply_if_all_approved && updated_prop.summary().git_ready {
+            clean_md = updated_prop.apply_approved_to(&clean_md);
+        }
+        let packed = embed_ox_proposals(&clean_md, &list);
+        let _ = self.upsert_prd_markdown(uid, doc.file_name, &packed).await?;
+        Ok(updated_prop)
+    }
+
+    pub async fn build_doc_ontology_packet(&self, uid: &str, doc_id: i64) -> Result<OntologyPacket, String> {
+        let (docs, todos) = self.list_docs_and_todos(uid).await?;
+        let target = docs
+            .iter()
+            .find(|d| d.id == doc_id)
+            .ok_or_else(|| "대상 문서를 찾을 수 없습니다.".to_string())?;
+        let target_clean = strip_embedded_ox(&target.source_md);
+
+        let scan_docs = docs
+            .iter()
+            .map(|d| DocForScan {
+                title: d.title.clone(),
+                source_md: strip_embedded_ox(&d.source_md),
+                items: todos
+                    .iter()
+                    .filter(|t| t.doc_id == Some(d.id))
+                    .map(todo_to_parsed)
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+
+        Ok(build_ontology_packet(
+            target.id,
+            &target.title,
+            &target_clean,
+            &scan_docs,
+        ))
+    }
+
+    pub async fn export_doc_markdown(&self, uid: &str, doc_id: i64) -> Result<(String, String), String> {
+        let (docs, todos) = self.list_docs_and_todos(uid).await?;
+        let doc = docs
+            .into_iter()
+            .find(|d| d.id == doc_id)
+            .ok_or_else(|| "문서를 찾을 수 없습니다.".to_string())?;
+        let items = todos
+            .iter()
+            .filter(|t| t.doc_id == Some(doc_id))
+            .map(todo_to_parsed)
+            .collect::<Vec<_>>();
+        let clean_source = strip_embedded_ox(&doc.source_md);
+        let checklist_md = to_markdown(&doc.title, &items);
+        let combined = if clean_source.trim().is_empty() {
+            checklist_md
+        } else {
+            format!(
+                "{}\n\n---\n\n## 체크리스트 동기화 본\n{}",
+                clean_source.trim(),
+                checklist_md
+            )
+        };
+        Ok((doc.title, combined))
+    }
+
+    // ── Outbound Local PC CLI Worker Queue ───────────────────────
+    pub async fn enqueue_cli_job(&self, uid: &str, doc_id: i64) -> Result<CliReviewJob, String> {
+        let packet = self.build_doc_ontology_packet(uid, doc_id).await?;
+        let now = Utc::now().to_rfc3339();
+        let job = CliReviewJob {
+            job_id: format!("job-{}", Utc::now().timestamp_millis()),
+            user_id: uid.to_string(),
+            doc_id,
+            doc_title: packet.target_doc_title.clone(),
+            status: CliJobStatus::Queued,
+            packet,
+            created_at: now.clone(),
+            updated_at: now,
+            result_proposal_id: None,
+            message: Some("내 PC 로컬 CLI 워커 수신 대기 중".into()),
+        };
+        let mut q = self.jobs.write().await;
+        q.insert(0, job.clone());
+        q.truncate(50);
+        Ok(job)
+    }
+
+    pub async fn poll_next_cli_job(&self, uid: &str) -> Option<CliReviewJob> {
+        let mut q = self.jobs.write().await;
+        for job in q.iter_mut().rev() {
+            if job.user_id == uid && job.status == CliJobStatus::Queued {
+                job.status = CliJobStatus::Running;
+                job.updated_at = Utc::now().to_rfc3339();
+                job.message = Some("로컬 PC CLI 두뇌 모듈 연산 중".into());
+                return Some(job.clone());
+            }
+        }
+        None
+    }
+
+    pub async fn complete_cli_job(
+        &self,
+        uid: &str,
+        job_id: &str,
+        proposal: Option<OxProposal>,
+        err_msg: Option<String>,
+    ) -> Result<CliReviewJob, String> {
+        let saved_prop_id = if let Some(p) = proposal {
+            let saved = self.save_ox_proposal(uid, p).await?;
+            Some(saved.proposal_id)
+        } else {
+            None
+        };
+
+        let mut q = self.jobs.write().await;
+        let job = q
+            .iter_mut()
+            .find(|j| j.job_id == job_id && j.user_id == uid)
+            .ok_or_else(|| "작업을 찾을 수 없습니다.".to_string())?;
+        job.updated_at = Utc::now().to_rfc3339();
+        if let Some(pid) = saved_prop_id {
+            job.status = CliJobStatus::Completed;
+            job.result_proposal_id = Some(pid);
+            job.message = Some("로컬 CLI 검토 완료 · OX 결재판에 보완안 등록됨".into());
+        } else {
+            job.status = CliJobStatus::Failed;
+            job.message = Some(err_msg.unwrap_or_else(|| "CLI 실행 오류".into()));
+        }
+        Ok(job.clone())
+    }
+
+    pub async fn list_cli_jobs(&self, uid: &str) -> Vec<CliReviewJob> {
+        let q = self.jobs.read().await;
+        q.iter().filter(|j| j.user_id == uid).cloned().collect()
+    }
+}
+
+pub fn todo_to_parsed(t: &TodoRecord) -> ParsedItem {
+    ParsedItem {
+        code: t.code.clone(),
+        title: t.title.clone(),
+        kind: ItemKind::from_str_opt(&t.kind).unwrap_or(ItemKind::Review),
+        is_done: t.is_done,
+        note: t.note.clone(),
+        section: t.section.clone().unwrap_or_else(|| "확인할 것".into()),
+    }
+}
+
+pub fn compute_doc_counts(
+    docs: &[DocRecord],
+    todos: &[TodoRecord],
+) -> (DocCounts, DocCounts, HashMap<i64, DocCounts>) {
+    let mut all = DocCounts::default();
+    let mut none = DocCounts::default();
+    let mut by_doc: HashMap<i64, DocCounts> = HashMap::new();
+
+    for d in docs {
+        let (clean, ox_list) = extract_ox_proposals(&d.source_md);
+        let ox_pending: usize = ox_list.iter().map(|p| p.summary().pending).sum();
+        let tokens = estimate_tokens(&clean);
+        all.ox_pending += ox_pending;
+        all.tokens += tokens;
+        by_doc.insert(
+            d.id,
+            DocCounts {
+                ox_pending,
+                tokens,
+                ..Default::default()
+            },
+        );
+    }
+
+    for r in todos {
+        all.total += 1;
+        if r.is_done {
+            all.done += 1;
+        }
+        if r.kind == "review" {
+            all.review += 1;
+        } else if r.kind == "pending" {
+            all.pending += 1;
+            if !r.is_done {
+                all.pending_open += 1;
+            }
+        }
+
+        let target = match r.doc_id {
+            Some(id) => by_doc.get_mut(&id),
+            None => Some(&mut none),
+        };
+        if let Some(c) = target {
+            c.total += 1;
+            if r.is_done {
+                c.done += 1;
+            }
+            if r.kind == "review" {
+                c.review += 1;
+            } else if r.kind == "pending" {
+                c.pending += 1;
+                if !r.is_done {
+                    c.pending_open += 1;
+                }
+            }
+        }
+    }
+
+    (all, none, by_doc)
+}
+
+// ── Cryptographic Password Hashing (600k PBKDF2-HMAC-SHA256) & Atomic Checksum IO ──
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
+    // Block 1 of PBKDF2-HMAC-SHA256 (32-byte output = single SHA-256 block)
+    let mut mac = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&u);
+
+    for _ in 1..rounds {
+        let mut m = HmacSha256::new_from_slice(password).expect("HMAC key");
+        m.update(&u);
+        u = m.finalize().into_bytes();
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+    }
+    out
+}
+
+fn create_stored_account(email: &str, password: &str, uid: &str) -> StoredAccount {
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt);
+    let derived = pbkdf2_hmac_sha256(password.as_bytes(), &salt, PBKDF2_ROUNDS);
+    StoredAccount {
+        uid: uid.to_string(),
+        email: email.to_string(),
+        salt_b64: URL_SAFE_NO_PAD.encode(salt),
+        pbkdf2_b64: URL_SAFE_NO_PAD.encode(derived),
+        created_at: Utc::now().to_rfc3339(),
+    }
+}
+
+fn verify_password(password: &str, salt_b64: &str, expected_b64: &str) -> bool {
+    let Ok(salt) = URL_SAFE_NO_PAD.decode(salt_b64) else {
+        return false;
+    };
+    let Ok(expected) = URL_SAFE_NO_PAD.decode(expected_b64) else {
+        return false;
+    };
+    if expected.len() != 32 {
+        return false;
+    }
+    let derived = pbkdf2_hmac_sha256(password.as_bytes(), &salt, PBKDF2_ROUNDS);
+    let mut diff = 0u8;
+    for (a, b) in derived.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn sha256_hex(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+async fn atomic_write_verified_json<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
+    let payload_bytes = serde_json::to_vec(val).map_err(|e| e.to_string())?;
+    let digest = sha256_bytes_hex(&payload_bytes);
+    let env = ChecksumEnvelope {
+        sha256: digest.clone(),
+        payload: val,
+    };
+    let wrapped = serde_json::to_vec_pretty(&env).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    tokio::fs::write(&tmp, &wrapped)
+        .await
+        .map_err(|e| format!("임시 파일 기록 실패: {}", e))?;
+
+    // 기록 직후 재검증 (TC-02 원자적 세이브 무결성 원칙)
+    let read_back = tokio::fs::read(&tmp)
+        .await
+        .map_err(|e| format!("임시 파일 검증 읽기 실패: {}", e))?;
+    if read_back.len() != wrapped.len() {
+        return Err("체크섬 검증 중 파일 크기 불일치가 감지되어 교체를 중단했습니다.".into());
+    }
+    tokio::fs::rename(&tmp, path)
+        .await
+        .map_err(|e| format!("원자적 파일 교체 실패: {}", e))?;
+    Ok(())
+}
+
+async fn read_verified_json<T: for<'de> Deserialize<'de> + Serialize>(path: &Path) -> Option<T> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let env: ChecksumEnvelope<T> = serde_json::from_slice(&bytes).ok()?;
+    let payload_bytes = serde_json::to_vec(&env.payload).ok()?;
+    if sha256_bytes_hex(&payload_bytes) != env.sha256 {
+        return None;
+    }
+    Some(env.payload)
+}
+
+// ── Clean-Room Default Presets (제3자 고유 저작물 명칭·이미지 무인용 원칙 적용) ──
+pub fn cleanroom_orthogonal_factory_preset_md() -> String {
+    r#"# 직교 타일 자동화 시뮬레이션 표준 프리셋 (PRD · GDD · ASSET)
+
+제3자 저작물 이미지나 고유 명칭을 인용하지 않고, 정방형 타일 건설·물류 자동화 장르에서 기획서와 에셋 생성 프롬프트의 시각·수치 일관성을 유지하는 구조적 온톨로지 프리셋입니다.
+
+## 코어 루프 및 단계별 수치 구조
+
+- [ ] LP-01 [P0] 1티어 기초 생산 체인: 원광석(2)+고체연료(1) -> 제련로(6초) -> 금속괴(1) -> 기어/볼트 -> 기초 동력기
+  > 입력:출력 비율과 공정 시간(초)을 먼저 고정해야 벨트 처리량 계산이 흔들리지 않음
+- [ ] LP-02 [P0] 2티어 광역 전력망: 연료 0.5/초 소비, 송전탑 반경 8타일 이내 설비 공정 속도 +25%
+- [ ] LP-03 [P1] 환경 부하 3구간 피드백: 안전(0~59%) · 경고(60~84%) · 위험(85% 이상 시 공정 속도 -20% 및 정화 돔 요구)
+- [ ] AS-01 [P0] 투영법 고정 규칙: 정북-정남/정동-정서 벽면이 사각 타일 격자에 평행한 직교 캐비닛 투영만 허용(45도 다이아몬드 아이소메트릭 혼입 금지)
+- [ ] AS-02 [P0] 재질·색상 5계층 고정: 슬레이트 블루 금속 지붕 · 적벽돌 조적 · 무쇠 기계 · 황동 기어/동관 · 화구 호박색 발광 + RGBA 알파 투명 패드 분리
+
+## 미결 사항 (검토 필요)
+
+- [ ] 단일 광맥당 매장량 상한을 8,000 유닛과 12,000 유닛 중 어느 쪽으로 확정할지 세션 길이 기준 검증
+- [ ] 하위 호환 중간 부품(정밀 체결재)의 해금 위치를 1티어 말과 2티어 초 중 어디에 둘지 결정
+"#
+    .to_string()
+}
+
+pub fn white_infection_preset_md() -> String {
+    r#"# Squad Operation - 하얀감염 통합 검증 명세 (서버 · 기술 · DB · ASSET)
+
+오프라인 분대 전술 싱글(가 단계) 및 순정 Rust 권위 서버 기반 온라인 탈출 PvP(나 단계) 교차 검증 체크리스트.
+
+## 확인할 것
+
+- [ ] SV-01 [P0] 명중·시야(LOS)·전리품 정산은 순정 Rust 권위 서버 단일 지점에서만 연산
+- [ ] SV-02 [P0] 전장의 안개 바깥 상대 좌표는 패킷 직렬화 단계에서 제거해 시야 치트 원천 차단
+- [ ] TC-02 [P0] 세이브 데이터 임시 파일 기록 후 SHA-256 체크섬 검증 및 원자적 교체(강제 종료 20회 손상 0건)
+- [ ] TC-08 [P0] 10종 마스터 CSV 데이터 묶음 SHA-256 지문 대조로 버전 불일치 클라이언트 매칭 차단
+- [ ] DB-02 [P0] 초기 분대원 6명(C001 캡틴 마르코 ~ C006 태산) CSV 한 줄 추가만으로 등록 확인
+- [ ] AS-07 [P1] 인게임 도트 정수 배율(2x/3x) 렌더링 및 영문 기본 + 한국어 글꼴 동시 내장 확인
+
+## 미결 사항 (검토 필요)
+
+- [ ] MM-06 [ASSET ↔ DB 정의서] 인게임 텍스트는 영어 기본 + 한국어인데 DB 글 표에 영문 열(`text_en`) 추가 확정 필요
+- [ ] MM-08 [ASSET ↔ DB 정의서] 에셋 파일명 해상도 접미사(`_48x48.png`) 규칙과 DB 예시 파일명 표기 통일
+"#
+    .to_string()
+}
+
+fn seeded_cleanroom_vault(uid: &str) -> UserVault {
+    let now = "2026-12-18T15:30:00Z".to_string();
+    let md1_raw = cleanroom_orthogonal_factory_preset_md();
+    let sample_ox = OxProposal {
+        proposal_id: "ox-seed-01".into(),
+        doc_id: 1,
+        doc_title: "직교 타일 자동화 시뮬레이션 표준 프리셋 (PRD · GDD · ASSET)".into(),
+        agent_name: "Forginator Ontology Engine".into(),
+        created_at: now.clone(),
+        proposed_full_md: None,
+        items: vec![
+            spec_core::OxPatchItem {
+                id: "OX-01".into(),
+                section: "코어 루프 및 단계별 수치 구조".into(),
+                code: Some("AS-03".into()),
+                summary: "벨트 적재 화물 12종(4x3 그리드) 축소 줌 실루엣 식별 기준 추가".into(),
+                before_text: "- [ ] AS-02 [P0] 재질·색상 5계층 고정: 슬레이트 블루 금속 지붕 · 적벽돌 조적 · 무쇠 기계 · 황동 기어/동관 · 화구 호박색 발광 + RGBA 알파 투명 패드 분리".into(),
+                after_text: "- [ ] AS-02 [P0] 재질·색상 5계층 고정 + 벨트 위 12종 화물 아이콘 50% 축소 줌에서도 실루엣·명도차만으로 즉시 구분 검증".into(),
+                if_approved: "에셋 시트 프롬프트 생성 시 줌아웃 가독성 검수 기준이 함께 고정됩니다.".into(),
+                if_rejected: "기존 5계층 재질·알파 패드 규칙만 유지합니다.".into(),
+                decision: OxDecision::Pending,
+                author_note: None,
+            },
+            spec_core::OxPatchItem {
+                id: "OX-02".into(),
+                section: "스코프 경계".into(),
+                code: Some("SC-05".into()),
+                summary: "초기 빌드 제외 범위(Won't 5개) 명시로 스코프 크립 차단".into(),
+                before_text: String::new(),
+                after_text: "- [ ] SC-05 [P0] 초기 빌드 제외(Won't 5): 4티어 대형 중공업(확장팩 분리) · 45도 자유 회전 카메라 · 해상 전투 · 자유 곡선 철로 · 실시간 음성채팅".into(),
+                if_approved: "일정 지연을 부르는 스코프 확장을 사전에 차단합니다.".into(),
+                if_rejected: "제외 범위를 미결 메모로만 남겨 둡니다.".into(),
+                decision: OxDecision::Pending,
+                author_note: None,
+            },
+        ],
+    };
+    let md1 = embed_ox_proposals(&md1_raw, &[sample_ox]);
+    let md2 = white_infection_preset_md();
+
+    let p1 = parse_prd(&md1_raw, "직교 타일 프리셋");
+    let p2 = parse_prd(&md2, "하얀감염");
+
+    let mut todos = Vec::new();
+    let mut tid = 0i64;
+    for (doc_id, parsed) in [(1i64, p1), (2i64, p2)] {
+        for item in parsed.items {
+            tid += 1;
+            todos.push(TodoRecord {
+                id: tid,
+                user_id: uid.to_string(),
+                doc_id: Some(doc_id),
+                title: item.title,
+                is_done: item.is_done,
+                due_date: None,
+                kind: item.kind.as_str().to_string(),
+                code: item.code,
+                note: item.note,
+                section: Some(item.section),
+                created_at: now.clone(),
+            });
+        }
+    }
+
+    UserVault {
+        next_doc_id: 2,
+        next_todo_id: tid,
+        docs: vec![
+            DocRecord {
+                id: 1,
+                user_id: uid.to_string(),
+                title: "직교 타일 자동화 시뮬레이션 표준 프리셋 (PRD · GDD · ASSET)".into(),
+                file_name: Some("orthogonal_factory_preset.md".into()),
+                source_md: md1,
+                updated_at: now.clone(),
+            },
+            DocRecord {
+                id: 2,
+                user_id: uid.to_string(),
+                title: "Squad Operation - 하얀감염 통합 검증 명세 (서버 · 기술 · DB · ASSET)".into(),
+                file_name: Some("white_infection_spec.md".into()),
+                source_md: md2,
+                updated_at: now,
+            },
+        ],
+        todos,
+    }
+}

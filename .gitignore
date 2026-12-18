@@ -1,0 +1,83 @@
+# =====================================================================
+# 순정 Rust 기반 웹사이트 & 도로단면 GIS 데이터 분석 표준 .gitignore
+# 관리 주체: 서버관리부 "로스" / rust-security-gitignore-guard
+# =====================================================================
+
+# 1. Rust 빌드 산출물 및 디버그 심볼
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.dwo
+
+# 2. 환경변수 및 API Key / 계정 비밀 파일 (절대 외부 노출 금지)
+.env
+.env.*
+!.env.example
+site.env
+*.env
+!*.env.example
+*secret*
+*secrets*
+*apikey*
+*api_key*
+*api-key*
+*token*
+*credentials*
+*passwd*
+*password*
+!SKILL.md
+!*security_audit*
+!*보안*
+
+# 3. 인증서 · 개인키 · 서명 비밀 · 클라우드/MCP 열쇠
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+keystore.properties
+local.properties
+.aws/
+aws_credentials*
+_MCP 열쇠.txt
+_MCP 문.json
+MCP 열쇠.json
+
+# 4. GIS / 지도 / 공공데이터 외부 API 로컬 열쇠 파일
+vworld_key*
+juso_key*
+topis_key*
+kakao_key*
+naver_key*
+ngrok.yml
+ngrok*.yml
+
+# 5. 비밀 임시 격리 폴더 및 로컬 전용 설정
+_비밀(깃 제외)/
+**/_비밀(깃 제외)/
+config.local.*
+*.local.toml
+*.local.json
+
+# 6. 로컬 데이터베이스 및 런타임 세션 캐시
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+session_store/
+
+# 7. OS / 에디터 임시 파일
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+
+# Forginator runtime data directory (never commit)
+/data/
+data/
+.local-data/
