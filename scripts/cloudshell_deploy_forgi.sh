@@ -48,6 +48,8 @@ echo "[3/6] 최신 GitHub main 소스 다운로드 및 순정 Rust(WASM + 서버
 SRC_DIR="/tmp/forginator-src"
 rm -rf "$SRC_DIR"
 git clone --depth 1 "$REPO_URL" "$SRC_DIR"
+mkdir -p "$CARGO_TARGET_DIR"
+ln -sfn "$CARGO_TARGET_DIR" "$SRC_DIR/target"
 cd "$SRC_DIR"
 
 cargo build --release -p spec-wasm --target wasm32-unknown-unknown
